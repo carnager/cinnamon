@@ -536,7 +536,11 @@ func (s *Service) writeMovieExtras(ctx context.Context, m tmdbMovie, f stagedFil
 	} else {
 		s.saveArtwork(ctx, dir, "poster.jpg", pickImage(images.Posters, "en", "de", "", m.OriginalLang), &warnings)
 		s.saveArtwork(ctx, dir, "fanart.jpg", pickImage(images.Backdrops, "", "en", "de", m.OriginalLang), &warnings)
-		s.saveLogo(ctx, dir, images.Logos, m.OriginalLang, &warnings)
+		if !s.saveFanartLogo(ctx, dir, "movies", m.ID, m.OriginalLang, &warnings) {
+			if !s.saveFanartLogo(ctx, dir, "tv", m.External.TVDb, m.OriginalLang, &warnings) {
+				s.saveLogo(ctx, dir, images.Logos, m.OriginalLang, &warnings)
+			}
+		}
 	}
 	s.saveActors(ctx, dir, m.Credits, &warnings)
 	return warnings, ctx.Err()

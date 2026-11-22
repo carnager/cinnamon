@@ -46,6 +46,7 @@ func (a *App) startOrganizer() {
 			return path
 		},
 		Lister:    organizer.NewShellLister(),
+		FanartKey: a.cfg.FanartAPIKey,
 		ScanPaths: func(lib config.Library, paths []string) { a.enqueueScopedScan(lib, paths) },
 		Indexed: func(ctx context.Context, paths []string) bool {
 			items, err := a.store.ItemsByPaths(ctx, paths)

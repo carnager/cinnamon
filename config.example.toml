@@ -9,6 +9,7 @@ traktClientId = ""
 traktClientSecret = ""
 tmdbApiKey = ""
 tmdbReadAccessToken = ""
+fanartApiKey = ""
 omdbApiKey = ""
 scanOnStart = false
 autoScan = false

@@ -226,10 +226,13 @@ func pickImage(list []tmdbImage, languages ...string) string {
 func downloadImage(ctx context.Context, path string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
+	link := path
 	if strings.HasPrefix(path, "/") {
-		path = "original" + path
+		link = tmdbImageBase + "original" + path
+	} else if !strings.HasPrefix(path, "https://") {
+		link = tmdbImageBase + path
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tmdbImageBase+path, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
 	if err != nil {
 		return nil, err
 	}

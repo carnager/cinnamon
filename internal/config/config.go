@@ -34,6 +34,7 @@ type Config struct {
 	TraktAPIURL        string        `json:"traktApiUrl" toml:"traktApiUrl"`
 	TMDbAPIKey         string        `json:"tmdbApiKey" toml:"tmdbApiKey"`
 	TMDbReadToken      string        `json:"tmdbReadAccessToken" toml:"tmdbReadAccessToken"`
+	FanartAPIKey       string        `json:"fanartApiKey" toml:"fanartApiKey"`
 	OMDbAPIKey         string        `json:"omdbApiKey" toml:"omdbApiKey"`
 	ScanOnStart        bool          `json:"scanOnStart" toml:"scanOnStart"`
 	AutoScan           bool          `json:"autoScan" toml:"autoScan"`
@@ -77,6 +78,7 @@ type diskConfig struct {
 	TraktAPIURL        string    `json:"traktApiUrl" toml:"traktApiUrl"`
 	TMDbAPIKey         string    `json:"tmdbApiKey" toml:"tmdbApiKey"`
 	TMDbReadToken      string    `json:"tmdbReadAccessToken" toml:"tmdbReadAccessToken"`
+	FanartAPIKey       string    `json:"fanartApiKey" toml:"fanartApiKey"`
 	OMDbAPIKey         string    `json:"omdbApiKey" toml:"omdbApiKey"`
 	ScanOnStart        *bool     `json:"scanOnStart" toml:"scanOnStart"`
 	AutoScan           *bool     `json:"autoScan" toml:"autoScan"`
@@ -202,6 +204,9 @@ func merge(cfg *Config, raw diskConfig) {
 	if raw.TMDbReadToken != "" {
 		cfg.TMDbReadToken = raw.TMDbReadToken
 	}
+	if raw.FanartAPIKey != "" {
+		cfg.FanartAPIKey = raw.FanartAPIKey
+	}
 	if raw.OMDbAPIKey != "" {
 		cfg.OMDbAPIKey = raw.OMDbAPIKey
 	}
@@ -296,6 +301,9 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("POPCORN_TMDB_READ_ACCESS_TOKEN"); v != "" {
 		cfg.TMDbReadToken = v
+	}
+	if v := os.Getenv("POPCORN_FANART_API_KEY"); v != "" {
+		cfg.FanartAPIKey = v
 	}
 	if v := os.Getenv("POPCORN_OMDB_API_KEY"); v != "" {
 		cfg.OMDbAPIKey = v

@@ -117,6 +117,9 @@ type Options struct {
 	FetchImage func(ctx context.Context, path string) ([]byte, error)
 	// FetchTheme returns a show's theme by TVDB id, nil if there is none.
 	FetchTheme func(ctx context.Context, tvdb int) ([]byte, error)
+	// FanartKey enables fanart.tv as the first source for logos.
+	FanartKey   string
+	FetchFanart func(ctx context.Context, kind string, id int) (fanartArt, error)
 }
 
 // Service keeps the current view of the download folders.
@@ -129,14 +132,15 @@ type Service struct {
 	showNFO func(ctx context.Context, libraryID, show string) string
 	lister  ArchiveLister
 
-	scanPaths  func(lib config.Library, paths []string)
-	indexed    func(ctx context.Context, paths []string) bool
-	probe      func(ctx context.Context, path string) (time.Duration, error)
-	fetchImage func(ctx context.Context, path string) ([]byte, error)
-	fetchTheme func(ctx context.Context, tvdb int) ([]byte, error)
-	wake       chan struct{}
-	running    *runningJob
-	baseCtx    context.Context // the server's lifetime; scans outlive any request or job
+	scanPaths   func(lib config.Library, paths []string)
+	indexed     func(ctx context.Context, paths []string) bool
+	probe       func(ctx context.Context, path string) (time.Duration, error)
+	fetchImage  func(ctx context.Context, path string) ([]byte, error)
+	fetchTheme  func(ctx context.Context, tvdb int) ([]byte, error)
+	fetchFanart func(ctx context.Context, kind string, id int) (fanartArt, error)
+	wake        chan struct{}
+	running     *runningJob
+	baseCtx     context.Context // the server's lifetime; scans outlive any request or job
 
 	mu         sync.RWMutex
 	folders    []string
@@ -173,6 +177,12 @@ func New(ctx context.Context, opts Options) *Service {
 	}
 	if s.fetchTheme == nil {
 		s.fetchTheme = downloadTheme
+	}
+	s.fetchFanart = opts.FetchFanart
+	if key := strings.TrimSpace(opts.FanartKey); s.fetchFanart == nil && key != "" {
+		s.fetchFanart = func(ctx context.Context, kind string, id int) (fanartArt, error) {
+			return fetchFanart(ctx, key, kind, id)
+		}
 	}
 	var raw string
 	if err := s.db.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key = 'inbox.folders'`).Scan(&raw); err == nil {

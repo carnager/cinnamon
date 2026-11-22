@@ -84,3 +84,28 @@ func TestLaterSearchesDoNotOutvoteTheFirst(t *testing.T) {
 		t.Error("an exact name and year should lead")
 	}
 }
+
+func TestKnownFilmBeatsObscureNamesake(t *testing.T) {
+	const title = "Presence"
+	short := Candidate{Kind: "movie", ID: 1, Title: "Presence", Year: 2024, Votes: 2}
+	film := Candidate{Kind: "movie", ID: 2, Title: "Presence", Year: 2025, Votes: 900}
+	old := Candidate{Kind: "movie", ID: 3, Title: "Presence", Year: 1999, Votes: 5000}
+	for _, c := range []*Candidate{&short, &film, &old} {
+		c.Score = scoreCandidate(title, 2024, *c)
+	}
+	list := []Candidate{short, film, old}
+	preferKnownNamesake(list, title, 2024)
+	if list[1].Score-list[0].Score < clearMargin {
+		t.Errorf("the known film should clearly lead: %v vs %v", list[1].Score, list[0].Score)
+	}
+	if list[2].Score >= list[1].Score {
+		t.Error("a film from another decade must not win on votes")
+	}
+	a, b := short, film
+	b.Votes = 15
+	list = []Candidate{a, b}
+	preferKnownNamesake(list, title, 2024)
+	if list[1].Score >= list[0].Score {
+		t.Error("two obscure films are not settled by votes")
+	}
+}

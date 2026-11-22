@@ -26,6 +26,7 @@ type Candidate struct {
 	Poster        string  `json:"poster,omitempty"`
 	Overview      string  `json:"overview,omitempty"`
 	Score         float64 `json:"score"`
+	Votes         int     `json:"votes,omitempty"`
 }
 
 const (
@@ -34,6 +35,42 @@ const (
 )
 
 const maxCandidates = 12
+
+// preferKnownNamesake settles titles that share a name within a year of the
+// release: a film with ten times the votes is the one being released, not the
+// obscure short that happens to have the exact year.
+func preferKnownNamesake(list []Candidate, title string, year int) {
+	if year == 0 {
+		return // without a year, votes alone would be a guess
+	}
+	var same []int
+	for i, c := range list {
+		name := max(nameSimilarity(title, c.Title), nameSimilarity(title, c.OriginalTitle))
+		if name >= 0.92 && (c.Year == 0 || abs(year-c.Year) <= 1) {
+			same = append(same, i)
+		}
+	}
+	if len(same) < 2 {
+		return
+	}
+	leader := same[0]
+	for _, i := range same {
+		if list[i].Votes > list[leader].Votes {
+			leader = i
+		}
+	}
+	top := -1.0
+	for _, i := range same {
+		if i == leader {
+			continue
+		}
+		if list[leader].Votes < 50 || list[leader].Votes < 10*max(list[i].Votes, 1) {
+			return
+		}
+		top = max(top, list[i].Score)
+	}
+	list[leader].Score = max(list[leader].Score, top+0.05)
+}
 
 func candidateKey(c Candidate) string { return fmt.Sprintf("%s:%d", c.Kind, c.ID) }
 
@@ -221,6 +258,7 @@ func scoreCandidate(title string, year int, c Candidate) float64 {
 }
 
 type tmdbResult struct {
+	VoteCount     int     `json:"vote_count"`
 	ID            int     `json:"id"`
 	Title         string  `json:"title"`
 	Name          string  `json:"name"`
@@ -266,7 +304,7 @@ ON CONFLICT(key) DO UPDATE SET payload = excluded.payload, fetched_at = CURRENT_
 }
 
 func (s *Service) searchOnce(ctx context.Context, kind, query string, year int) ([]Candidate, error) {
-	key := fmt.Sprintf("search:%s:%d:%s", kind, year, strings.ToLower(query))
+	key := fmt.Sprintf("search2:%s:%d:%s", kind, year, strings.ToLower(query))
 	var out []Candidate
 	err := s.cached(ctx, key, &out, func() (any, error) {
 		values := url.Values{"query": {query}, "language": {"de-DE"}, "include_adult": {"false"}}
@@ -285,7 +323,9 @@ func (s *Service) searchOnce(ctx context.Context, kind, query string, year int) 
 		}
 		list := make([]Candidate, 0, min(len(res.Results), 10))
 		for _, r := range res.Results[:min(len(res.Results), 10)] {
-			list = append(list, r.candidate(kind))
+			c := r.candidate(kind)
+			c.Votes = r.VoteCount
+			list = append(list, c)
 		}
 		return list, nil
 	})
@@ -328,7 +368,7 @@ func (s *Service) Search(ctx context.Context, kind, title string, year int) ([]C
 	var list []Candidate
 	have := map[string]bool{}
 	first := map[string]bool{}
-	for _, a := range attempts {
+	for i, a := range attempts {
 		found, err := s.searchOnce(ctx, kind, a.q, a.y)
 		if err != nil {
 			return nil, err
@@ -347,11 +387,14 @@ func (s *Service) Search(ctx context.Context, kind, title string, year int) ([]C
 				first[candidateKey(c)] = true
 			}
 		}
-		if good {
+		// The year in a release name is often a festival year, a year before
+		// TMDb's: always look once without it (Presence, 2024 vs 2025).
+		if good && (year == 0 || i >= 1) {
 			break
 		}
 	}
 	rankLaterHits(list, first, title, year)
+	preferKnownNamesake(list, title, year)
 	sort.SliceStable(list, func(i, j int) bool { return list[i].Score > list[j].Score })
 	if len(list) > maxCandidates {
 		list = list[:maxCandidates]

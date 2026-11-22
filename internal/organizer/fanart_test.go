@@ -2,6 +2,7 @@ package organizer
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -80,5 +81,39 @@ func TestFanartLogoFirstThenTMDb(t *testing.T) {
 	}
 	if len(warnings) != 0 {
 		t.Errorf("warnings: %v", warnings)
+	}
+}
+
+// A whole import asks fanart.tv with the right kind and id.
+func TestImportsAskFanartWithTheRightID(t *testing.T) {
+	h := newHarness(t)
+	var asked []string
+	h.s.fetchFanart = func(_ context.Context, kind string, id int) (fanartArt, error) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		asked = append(asked, fmt.Sprintf("%s:%d", kind, id))
+		return fanartArt{HDTVLogo: []fanartImage{{URL: "https://assets.fanart.tv/show.png", Lang: "en"}}}, nil
+	}
+	h.video("Still.Water.S01.German.720p.WEB.x264-X/a.s01e01.mkv")
+	h.video("Still.Water.S01.German.720p.WEB.x264-X/a.s01e02.mkv")
+	h.video("Ausloeschung.2018.German.DL.1080p.BluRay.x264-RH/rh-a.mkv")
+	h.scan()
+	for _, name := range []string{"Still.Water", "Ausloeschung"} {
+		id, err := h.s.Import(h.ctx, h.release(name).ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j := h.job(id); j.Status != JobDone {
+			t.Fatalf("job: %+v", j)
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if strings.Join(asked, " ") != "tv:777 movies:10" {
+		t.Errorf("asked %v", asked)
+	}
+	logo, _ := os.ReadFile(filepath.Join(h.shows, "Stilles Wasser (2022)", "clearlogo.png"))
+	if !strings.HasSuffix(string(logo), "show.png") {
+		t.Errorf("show logo %q", logo)
 	}
 }

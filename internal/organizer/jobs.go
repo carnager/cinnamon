@@ -537,9 +537,7 @@ func (s *Service) writeMovieExtras(ctx context.Context, m tmdbMovie, f stagedFil
 		s.saveArtwork(ctx, dir, "poster.jpg", pickImage(images.Posters, "en", "de", "", m.OriginalLang), &warnings)
 		s.saveArtwork(ctx, dir, "fanart.jpg", pickImage(images.Backdrops, "", "en", "de", m.OriginalLang), &warnings)
 		if !s.saveFanartLogo(ctx, dir, "movies", m.ID, m.OriginalLang, &warnings) {
-			if !s.saveFanartLogo(ctx, dir, "tv", m.External.TVDb, m.OriginalLang, &warnings) {
-				s.saveLogo(ctx, dir, images.Logos, m.OriginalLang, &warnings)
-			}
+			s.saveLogo(ctx, dir, images.Logos, m.OriginalLang, &warnings)
 		}
 	}
 	s.saveActors(ctx, dir, m.Credits, &warnings)
@@ -602,7 +600,9 @@ func (s *Service) writeShowExtras(ctx context.Context, m tmdbShow, seasons map[i
 	} else {
 		s.saveArtwork(ctx, dir, "poster.jpg", pickImage(images.Posters, "en", "de", "", m.OriginalLang), &warnings)
 		s.saveArtwork(ctx, dir, "fanart.jpg", pickImage(images.Backdrops, "", "en", "de", m.OriginalLang), &warnings)
-		s.saveLogo(ctx, dir, images.Logos, m.OriginalLang, &warnings)
+		if !s.saveFanartLogo(ctx, dir, "tv", m.External.TVDb, m.OriginalLang, &warnings) {
+			s.saveLogo(ctx, dir, images.Logos, m.OriginalLang, &warnings)
+		}
 	}
 	s.saveActors(ctx, dir, m.Credits, &warnings)
 	s.saveTheme(ctx, dir, m.External.TVDb, &warnings)

@@ -18,9 +18,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// copyRate caps background copies, so an import never starves a stream that
-// is reading from the same NAS.
-var copyRate int64 = 90 << 20
+// copyRate limits copying and verifying, in bytes per second. 0 means full
+// speed, which is the default; tests slow it down to cancel a running copy.
+var copyRate int64
 
 const copyBuffer = 4 << 20
 
@@ -40,6 +40,9 @@ type pacer struct {
 }
 
 func (p *pacer) wait(ctx context.Context, n int) error {
+	if copyRate <= 0 {
+		return ctx.Err()
+	}
 	p.bytes += int64(n)
 	due := time.Duration(float64(p.bytes) / float64(copyRate) * float64(time.Second))
 	if sleep := due - time.Since(p.start); sleep > 0 {

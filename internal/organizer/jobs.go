@@ -531,12 +531,14 @@ func (s *Service) writeMovieExtras(ctx context.Context, m tmdbMovie, f stagedFil
 	if err := writeNew(filepath.Join(dir, stem(f.plan.Target)+".nfo"), nfo); err != nil {
 		return nil, err
 	}
-	if images, err := s.images(ctx, "movie", m.ID); err != nil {
+	if images, err := s.images(ctx, "movie", m.ID, m.OriginalLang); err != nil {
 		warnings = append(warnings, "Could not load artwork: "+err.Error())
 	} else {
-		s.saveArtwork(ctx, dir, "poster.jpg", pickImage(images.Posters, "en", "de", ""), &warnings)
-		s.saveArtwork(ctx, dir, "fanart.jpg", pickImage(images.Backdrops, "", "en", "de"), &warnings)
+		s.saveArtwork(ctx, dir, "poster.jpg", pickImage(images.Posters, "en", "de", "", m.OriginalLang), &warnings)
+		s.saveArtwork(ctx, dir, "fanart.jpg", pickImage(images.Backdrops, "", "en", "de", m.OriginalLang), &warnings)
+		s.saveLogo(ctx, dir, images.Logos, m.OriginalLang, &warnings)
 	}
+	s.saveActors(ctx, dir, m.Credits, &warnings)
 	return warnings, ctx.Err()
 }
 
@@ -568,7 +570,17 @@ func (s *Service) writeShowExtras(ctx context.Context, m tmdbShow, seasons map[i
 			return warnings, err
 		}
 		f.sidecars = append(f.sidecars, name)
+		// The preview image of a double episode is its first part's.
+		if ep, ok := seasons[f.plan.Season][f.plan.Episode]; ok && ep.Still != "" {
+			still := stem(f.plan.Target) + ".jpg"
+			dir := filepath.Join(staging, filepath.Dir(f.plan.Target))
+			s.saveArtwork(ctx, dir, still, ep.Still, &warnings)
+			if _, err := os.Stat(filepath.Join(dir, still)); err == nil {
+				f.sidecars = append(f.sidecars, still)
+			}
+		}
 	}
+	s.writeSeasonPosters(ctx, m.ID, m.OriginalLang, done, staging, plan, &warnings)
 	if plan.ExistsAs != "" {
 		return warnings, ctx.Err()
 	}
@@ -581,11 +593,14 @@ func (s *Service) writeShowExtras(ctx context.Context, m tmdbShow, seasons map[i
 	if err := writeNew(filepath.Join(dir, "tvshow.nfo"), nfo); err != nil {
 		return warnings, err
 	}
-	if images, err := s.images(ctx, "tv", m.ID); err != nil {
+	if images, err := s.images(ctx, "tv", m.ID, m.OriginalLang); err != nil {
 		warnings = append(warnings, "Could not load artwork: "+err.Error())
 	} else {
-		s.saveArtwork(ctx, dir, "poster.jpg", pickImage(images.Posters, "en", "de", ""), &warnings)
-		s.saveArtwork(ctx, dir, "fanart.jpg", pickImage(images.Backdrops, "", "en", "de"), &warnings)
+		s.saveArtwork(ctx, dir, "poster.jpg", pickImage(images.Posters, "en", "de", "", m.OriginalLang), &warnings)
+		s.saveArtwork(ctx, dir, "fanart.jpg", pickImage(images.Backdrops, "", "en", "de", m.OriginalLang), &warnings)
+		s.saveLogo(ctx, dir, images.Logos, m.OriginalLang, &warnings)
 	}
+	s.saveActors(ctx, dir, m.Credits, &warnings)
+	s.saveTheme(ctx, dir, m.External.TVDb, &warnings)
 	return warnings, ctx.Err()
 }

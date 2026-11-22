@@ -115,6 +115,8 @@ type Options struct {
 	// Probe and FetchImage default to ffprobe and TMDb's image server.
 	Probe      func(ctx context.Context, path string) (time.Duration, error)
 	FetchImage func(ctx context.Context, path string) ([]byte, error)
+	// FetchTheme returns a show's theme by TVDB id, nil if there is none.
+	FetchTheme func(ctx context.Context, tvdb int) ([]byte, error)
 }
 
 // Service keeps the current view of the download folders.
@@ -131,6 +133,7 @@ type Service struct {
 	indexed    func(ctx context.Context, paths []string) bool
 	probe      func(ctx context.Context, path string) (time.Duration, error)
 	fetchImage func(ctx context.Context, path string) ([]byte, error)
+	fetchTheme func(ctx context.Context, tvdb int) ([]byte, error)
 	wake       chan struct{}
 	running    *runningJob
 	baseCtx    context.Context // the server's lifetime; scans outlive any request or job
@@ -159,7 +162,7 @@ func New(ctx context.Context, opts Options) *Service {
 		db: opts.DB, log: opts.Log, tmdb: opts.TMDb, libs: opts.Libraries,
 		items: opts.Items, showNFO: opts.ShowNFO, lister: opts.Lister,
 		entries:   map[string]*entry{},
-		scanPaths: opts.ScanPaths, indexed: opts.Indexed, probe: opts.Probe, fetchImage: opts.FetchImage,
+		scanPaths: opts.ScanPaths, indexed: opts.Indexed, probe: opts.Probe, fetchImage: opts.FetchImage, fetchTheme: opts.FetchTheme,
 	}
 	s.baseCtx = ctx
 	if s.probe == nil {
@@ -167,6 +170,9 @@ func New(ctx context.Context, opts Options) *Service {
 	}
 	if s.fetchImage == nil {
 		s.fetchImage = downloadImage
+	}
+	if s.fetchTheme == nil {
+		s.fetchTheme = downloadTheme
 	}
 	var raw string
 	if err := s.db.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key = 'inbox.folders'`).Scan(&raw); err == nil {

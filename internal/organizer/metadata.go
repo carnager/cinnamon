@@ -42,6 +42,7 @@ type tmdbMovie struct {
 	ID            int          `json:"id"`
 	Title         string       `json:"title"`
 	OriginalTitle string       `json:"original_title"`
+	OriginalLang  string       `json:"original_language"`
 	Overview      string       `json:"overview"`
 	Tagline       string       `json:"tagline"`
 	ReleaseDate   string       `json:"release_date"`
@@ -68,6 +69,7 @@ type tmdbShow struct {
 	ID            int          `json:"id"`
 	Name          string       `json:"name"`
 	OriginalName  string       `json:"original_name"`
+	OriginalLang  string       `json:"original_language"`
 	Overview      string       `json:"overview"`
 	Tagline       string       `json:"tagline"`
 	FirstAir      string       `json:"first_air_date"`
@@ -116,6 +118,7 @@ type tmdbImage struct {
 type tmdbImages struct {
 	Posters   []tmdbImage `json:"posters"`
 	Backdrops []tmdbImage `json:"backdrops"`
+	Logos     []tmdbImage `json:"logos"`
 }
 
 func (s *Service) movieFull(ctx context.Context, id int) (tmdbMovie, error) {
@@ -166,17 +169,27 @@ func (s *Service) episodeExternal(ctx context.Context, showID, season, episode i
 	return out
 }
 
-func (s *Service) images(ctx context.Context, kind string, id int) (tmdbImages, error) {
+// imageLanguages asks for English, German and textless art, plus the title's
+// own language: a Norwegian show may have its logo in Norwegian only.
+func imageLanguages(original string) string {
+	if original == "" || original == "en" || original == "de" {
+		return "en,de,null"
+	}
+	return "en,de,null," + original
+}
+
+func (s *Service) images(ctx context.Context, kind string, id int, original string) (tmdbImages, error) {
 	var out tmdbImages
-	err := s.cached(ctx, fmt.Sprintf("images:%s:%d", kind, id), &out, func() (any, error) {
+	err := s.cached(ctx, fmt.Sprintf("images:%s:%d:%s", kind, id, original), &out, func() (any, error) {
 		var m tmdbImages
-		err := s.tmdb.Get(ctx, fmt.Sprintf("/3/%s/%d/images", kind, id), url.Values{"include_image_language": {"en,de,null"}}, &m)
+		err := s.tmdb.Get(ctx, fmt.Sprintf("/3/%s/%d/images", kind, id), url.Values{"include_image_language": {imageLanguages(original)}}, &m)
 		return m, err
 	})
 	return out, err
 }
 
 // pickImage applies the library's preference order for languages, then votes.
+// An image in any other language is never chosen.
 func pickImage(list []tmdbImage, languages ...string) string {
 	rank := func(lang string) int {
 		for i, l := range languages {
@@ -186,7 +199,12 @@ func pickImage(list []tmdbImage, languages ...string) string {
 		}
 		return len(languages)
 	}
-	sorted := append([]tmdbImage{}, list...)
+	var sorted []tmdbImage
+	for _, img := range list {
+		if rank(img.Language) < len(languages) {
+			sorted = append(sorted, img)
+		}
+	}
 	sort.SliceStable(sorted, func(i, j int) bool {
 		a, b := sorted[i], sorted[j]
 		if ra, rb := rank(a.Language), rank(b.Language); ra != rb {
@@ -203,11 +221,15 @@ func pickImage(list []tmdbImage, languages ...string) string {
 	return sorted[0].Path
 }
 
-// downloadImage fetches artwork and refuses anything that is not an image.
+// downloadImage fetches artwork and refuses anything that is not an image. A
+// path is "/x.jpg" for the original or "h632/x.jpg" for a given size.
 func downloadImage(ctx context.Context, path string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tmdbImageBase+"original"+path, nil)
+	if strings.HasPrefix(path, "/") {
+		path = "original" + path
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tmdbImageBase+path, nil)
 	if err != nil {
 		return nil, err
 	}

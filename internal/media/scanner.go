@@ -1605,3 +1605,13 @@ func IsVideo(path string) bool {
 }
 
 var ErrNotVideo = errors.New("not a supported video file")
+
+// ActorImageFile is the file name a new actor portrait is stored under, or ""
+// if the name can't be a file.
+func ActorImageFile(name string) string {
+	base := strings.ReplaceAll(strings.TrimSpace(sanitizeActorImageName(name)), " ", "_")
+	if base == "" || strings.HasPrefix(base, ".") || strings.ContainsAny(base, "/\x00") {
+		return ""
+	}
+	return base + ".jpg"
+}

@@ -40,13 +40,13 @@ func (fakeTMDb) Get(_ context.Context, path string, values url.Values, dest any)
 	case path == "/3/movie/10":
 		body = `{"id":10,"title":"Auslöschung","original_title":"Annihilation","overview":"Plot","tagline":"Tag","release_date":"2018-02-22","runtime":115,"vote_average":6.9,"vote_count":100,"imdb_id":"tt2798920","genres":[{"name":"Science Fiction"}],"credits":{"cast":[{"name":"Natalie Portman","character":"Lena","profile_path":"/a.jpg"}],"crew":[{"name":"Alex Garland","job":"Director"}]},"release_dates":{"results":[{"iso_3166_1":"DE","release_dates":[{"certification":"16"}]}]}}`
 	case path == "/3/tv/20":
-		body = `{"id":20,"name":"Stilles Wasser","original_name":"Still Water","overview":"Show plot","first_air_date":"2022-01-01","status":"Ended","external_ids":{"tvdb_id":777,"imdb_id":"tt777"},"content_ratings":{"results":[{"iso_3166_1":"DE","rating":"12"}]}}`
+		body = `{"id":20,"name":"Stilles Wasser","original_name":"Still Water","overview":"Show plot","first_air_date":"2022-01-01","status":"Ended","credits":{"cast":[{"name":"Miodrag 'Miki' Krstović","character":"X","profile_path":"/m.jpg"},{"name":"No Picture","character":"Y"}]},"external_ids":{"tvdb_id":777,"imdb_id":"tt777"},"content_ratings":{"results":[{"iso_3166_1":"DE","rating":"12"}]}}`
 	case path == "/3/tv/20/season/1":
-		body = `{"episodes":[{"id":201,"episode_number":1,"name":"Eins","overview":"E1"},{"id":202,"episode_number":2,"name":"Zwei: Teil","overview":"E2"}]}`
+		body = `{"episodes":[{"id":201,"episode_number":1,"name":"Eins","overview":"E1"},{"id":202,"episode_number":2,"name":"Zwei: Teil","overview":"E2","still_path":"/still2.jpg"}]}`
 	case strings.HasSuffix(path, "/external_ids"):
 		body = `{"tvdb_id":999,"imdb_id":"tt999"}`
 	case strings.HasSuffix(path, "/images"):
-		body = `{"posters":[{"file_path":"/de.jpg","iso_639_1":"de","vote_average":9},{"file_path":"/en.jpg","iso_639_1":"en","vote_average":5}],"backdrops":[{"file_path":"/text.jpg","iso_639_1":"en","vote_average":9},{"file_path":"/clean.jpg","iso_639_1":null,"vote_average":5}]}`
+		body = `{"posters":[{"file_path":"/de.jpg","iso_639_1":"de","vote_average":9},{"file_path":"/en.jpg","iso_639_1":"en","vote_average":5}],"backdrops":[{"file_path":"/text.jpg","iso_639_1":"en","vote_average":9},{"file_path":"/clean.jpg","iso_639_1":null,"vote_average":5}],"logos":[{"file_path":"/logo.svg","iso_639_1":"en","vote_average":10},{"file_path":"/logo-de.png","iso_639_1":"de","vote_average":9},{"file_path":"/logo-en.png","iso_639_1":"en","vote_average":5}]}`
 	default:
 		return fmt.Errorf("unexpected TMDb path %s", path)
 	}
@@ -65,6 +65,7 @@ type harness struct {
 	scanned   []string
 	images    []string
 	probeErr  error
+	imageErr  error
 }
 
 func newHarness(t *testing.T) *harness {
@@ -116,7 +117,16 @@ func newHarness(t *testing.T) *harness {
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			h.images = append(h.images, path)
+			if h.imageErr != nil {
+				return nil, h.imageErr
+			}
 			return []byte("\xFF\xD8\xFFimage" + path), nil
+		},
+		FetchTheme: func(_ context.Context, tvdb int) ([]byte, error) {
+			if tvdb != 777 {
+				return nil, nil
+			}
+			return []byte("ID3theme"), nil
 		},
 	})
 	if err := h.s.SetFolders(ctx, []string{h.downloads}); err != nil {
@@ -383,13 +393,16 @@ func TestImportEpisodeIntoExistingShowOnlyAdds(t *testing.T) {
 		}
 	}
 	base := filepath.Join("Stilles Wasser (2022)", "Season 1", "Stilles Wasser - S01E02 - Zwei Teil")
-	for _, ext := range []string{".mkv", ".nfo"} {
+	for _, ext := range []string{".mkv", ".nfo", ".jpg"} {
 		if _, ok := after[base+ext]; !ok {
 			t.Errorf("missing %s", base+ext)
 		}
 	}
-	if len(after) != len(library)+2 {
-		t.Errorf("%d new files, want 2", len(after)-len(library))
+	if _, ok := after[filepath.Join("Stilles Wasser (2022)", "Season 1", "season01-poster.jpg")]; !ok {
+		t.Error("season without a poster did not get one")
+	}
+	if len(after) != len(library)+4 {
+		t.Errorf("%d new files, want 4", len(after)-len(library))
 	}
 	h.noStaging()
 }
@@ -414,6 +427,76 @@ func TestDuplicateEpisodesNeedADecision(t *testing.T) {
 	}
 	if d, _ = h.s.Detail(h.ctx, r.ID); !d.Plan.Ready || d.Plan.New != 1 {
 		t.Fatalf("after leaving one out: %+v", d.Plan.Blockers)
+	}
+}
+
+func TestNewShowGetsAllExtras(t *testing.T) {
+	h := newHarness(t)
+	h.video("Still.Water.S01.German.720p.WEB.x264-X/a.s01e01.mkv")
+	h.video("Still.Water.S01.German.720p.WEB.x264-X/a.s01e02.mkv")
+	h.scan()
+	id, err := h.s.Import(h.ctx, h.release("Still.Water").ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := h.job(id)
+	if j.Status != JobDone || len(j.Warnings) != 0 {
+		t.Fatalf("job: %+v", j)
+	}
+	dir := filepath.Join(h.shows, "Stilles Wasser (2022)")
+	for _, f := range []string{"tvshow.nfo", "poster.jpg", "fanart.jpg", "clearlogo.png", "theme.mp3", "Season 1/season01-poster.jpg", "Season 1/Stilles Wasser - S01E02 - Zwei Teil.jpg"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			t.Errorf("missing %s", f)
+		}
+	}
+	if logo, _ := os.ReadFile(filepath.Join(dir, "clearlogo.png")); !strings.HasSuffix(string(logo), "/logo-en.png") {
+		t.Errorf("logo choice: %q", logo)
+	}
+	actors := filepath.Join(dir, ".actors")
+	if got := media.FindActorThumb("Miodrag 'Miki' Krstović", actors); got == "" {
+		t.Error("the scanner can't find the saved actor image")
+	}
+	if entries, _ := os.ReadDir(actors); len(entries) != 1 {
+		t.Errorf("%d actor images, want 1", len(entries))
+	}
+	if !contains(h.images, "h632/m.jpg") {
+		t.Errorf("actor size not requested: %v", h.images)
+	}
+}
+
+func TestImageLanguagePreference(t *testing.T) {
+	list := []tmdbImage{{Path: "/zh.png", Language: "zh", Vote: 10}, {Path: "/no.png", Language: "no", Vote: 1}}
+	if got := pickImage(list, "en", "de", "", "no"); got != "/no.png" {
+		t.Errorf("own language not used: %q", got)
+	}
+	if got := pickImage(append(list, tmdbImage{Path: "/de.png", Language: "de"}), "en", "de", "", "no"); got != "/de.png" {
+		t.Errorf("German should beat the original language: %q", got)
+	}
+	if got := pickImage(list[:1], "en", "de", "", "no"); got != "" {
+		t.Errorf("unrelated language chosen: %q", got)
+	}
+	if got := imageLanguages("no"); got != "en,de,null,no" {
+		t.Errorf("query: %q", got)
+	}
+}
+
+func TestFailedExtrasDoNotFailTheImport(t *testing.T) {
+	h := newHarness(t)
+	h.video("Ausloeschung.2018.German.DL.1080p.BluRay.x264-RH/rh-a.mkv")
+	h.scan()
+	h.mu.Lock()
+	h.imageErr = errors.New("image server down")
+	h.mu.Unlock()
+	id, err := h.s.Import(h.ctx, h.release("Ausloeschung").ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := h.job(id)
+	if j.Status != JobDone || len(j.Warnings) == 0 {
+		t.Fatalf("job: %+v", j)
+	}
+	if _, err := os.Stat(filepath.Join(h.movies, "Ausloeschung (2018)", "Ausloeschung (2018).mkv")); err != nil {
+		t.Error(err)
 	}
 }
 

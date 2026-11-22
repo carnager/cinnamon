@@ -434,7 +434,8 @@ func (a *App) tmdbGet(ctx context.Context, path string, values url.Values, dest 
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+	// A season's episode list with its crew runs to several hundred KB.
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return fmt.Errorf("tmdb request failed: %s", strings.TrimSpace(string(body)))
 	}

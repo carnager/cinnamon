@@ -20,6 +20,7 @@ import (
 	"popcorn/internal/auth"
 	"popcorn/internal/config"
 	"popcorn/internal/media"
+	"popcorn/internal/organizer"
 	"popcorn/internal/version"
 )
 
@@ -56,6 +57,7 @@ type App struct {
 	traktLiveMu       sync.Mutex
 	traktLiveBuilders map[string]func(context.Context, string, traktLiveScope) ([]traktLiveEntry, error)
 	traktLiveRunning  map[string]bool
+	organizer         *organizer.Service
 	similarMu         sync.Mutex
 	similar           map[int64]similarCacheEntry
 	similarWork       map[int64]bool
@@ -108,6 +110,7 @@ func New(opts Options) *App {
 		scopedPending: map[string]map[string]bool{},
 		scopedRunning: map[string]bool{},
 	}
+	app.startOrganizer()
 	app.cleanHLSScratch()
 	app.cleanThumbCache()
 	go app.reapIdleHLSSessions()
@@ -246,6 +249,17 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /api/items/{id}/hls/{session}/{segment}", a.hlsSegment)
 	mux.HandleFunc("DELETE /api/hls/{session}", a.hlsStop)
 	mux.HandleFunc("GET /api/items/{id}/image/{kind}", a.image)
+	mux.HandleFunc("GET /api/inbox", a.inboxState)
+	mux.HandleFunc("POST /api/inbox/scan", a.inboxScan)
+	mux.HandleFunc("GET /api/inbox/settings", a.inboxSettings)
+	mux.HandleFunc("PUT /api/inbox/settings", a.inboxSettingsSave)
+	mux.HandleFunc("GET /api/inbox/search", a.inboxSearch)
+	mux.HandleFunc("GET /api/inbox/browse", a.inboxBrowse)
+	mux.HandleFunc("POST /api/inbox/manual", a.inboxManualAdd)
+	mux.HandleFunc("GET /api/inbox/releases/{id}", a.inboxRelease)
+	mux.HandleFunc("PUT /api/inbox/releases/{id}/choice", a.inboxChoiceSave)
+	mux.HandleFunc("DELETE /api/inbox/releases/{id}/choice", a.inboxChoiceDelete)
+	mux.HandleFunc("DELETE /api/inbox/releases/{id}/manual", a.inboxManualRemove)
 	mux.Handle("/", webClient())
 	return logging(a.log, a.authGate(mux))
 }

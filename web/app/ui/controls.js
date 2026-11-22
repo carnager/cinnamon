@@ -58,7 +58,7 @@ export function ErrorState({ error, retry }) {
     ${retry && html`<button type="button" class="btn btn-ghost" onClick=${retry}>Try again</button>`}</div>`;
 }
 
-export function Modal({ title, onClose, children }) {
+export function Modal({ title, onClose, children, class: className }) {
   const ref = useRef(null);
   useEffect(() => {
     const previous = document.activeElement;
@@ -71,7 +71,7 @@ export function Modal({ title, onClose, children }) {
     };
   }, []);
   return html`<div class="modal-backdrop" onPointerDown=${(e) => { if (e.target === e.currentTarget) onClose(); }}>
-    <div class="modal" role="dialog" aria-modal="true" aria-label=${title} tabindex="-1" ref=${ref}>
+    <div class=${cx("modal", className)} role="dialog" aria-modal="true" aria-label=${title} tabindex="-1" ref=${ref}>
       <header class="modal-head"><h2>${title}</h2>
         <button type="button" class="btn btn-icon" aria-label="Close" onClick=${onClose}><${Icon} name="x" size=${18} /></button>
       </header>

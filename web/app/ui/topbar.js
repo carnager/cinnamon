@@ -110,6 +110,7 @@ export function TopBar({ user, overlay = false }) {
     { key: "home", label: "Home", href: "/" },
     ...(libraries || []).map((l) => ({ key: `library:${l.id}`, label: l.name, href: paths.library(l.id) })),
     { key: "watchlist", label: "Watchlist", href: paths.watchlist() },
+    ...(user?.isAdmin ? [{ key: "add", label: "Add", href: paths.add() }] : []),
   ];
   return html`<header class=${cx("topbar", overlay && "is-overlay", scrolled && "is-scrolled")}>
     <${Brand} />

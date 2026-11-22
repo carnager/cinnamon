@@ -494,6 +494,43 @@ function LibraryRow({ library, status: s }) {
   return html`<${Row} title=${library.name} description=${[size, scan].filter(Boolean).join(" · ")} />`;
 }
 
+// Where the Add page looks for new downloads. They are only ever read.
+function DownloadFolders() {
+  const [folders, setFolders] = useState(null);
+  const [saved, setSaved] = useState("");
+  const action = useAction();
+  useEffect(() => {
+    api("/api/inbox/settings").then((s) => {
+      const list = s.folders?.length ? s.folders : [""];
+      setFolders(list);
+      setSaved(JSON.stringify(list));
+    }).catch(() => setFolders([""]));
+  }, []);
+  if (!folders) return html`<div class="set-loading"></div>`;
+  const update = (i, value) => setFolders(folders.map((f, j) => (j === i ? value : f)));
+  const save = () => action.run("save", async () => {
+    const res = await api("/api/inbox/settings", { method: "PUT", body: { folders } });
+    const list = res.folders?.length ? res.folders : [""];
+    setFolders(list);
+    setSaved(JSON.stringify(list));
+    return "Saved. The Add page is scanning them now.";
+  });
+  return html`<${Group} title="Download folders" description="The Add page offers what it finds here. Files are only read and always stay where they are.">
+    <div class="folder-list">
+      ${folders.map((f, i) => html`<div class="folder-row" key=${i}>
+        <input type="text" aria-label="Download folder" placeholder="/path/on/the/server" value=${f} onInput=${(e) => update(i, e.currentTarget.value)} />
+        ${folders.length > 1 && html`<button type="button" class="btn btn-icon" aria-label="Remove folder" onClick=${() => setFolders(folders.filter((_, j) => j !== i))}><${Icon} name="x" size=${16} /></button>`}
+      </div>`)}
+    </div>
+    <div class="set-actions">
+      <button type="button" class="btn btn-text" onClick=${() => setFolders([...folders, ""])}>+ Add folder</button>
+      <span class="set-spacer"></span>
+      <button type="button" class="btn btn-primary" disabled=${Boolean(action.busy) || JSON.stringify(folders) === saved} onClick=${save}>Save</button>
+    </div>
+    <${ActionResult} action=${action} />
+  <//>`;
+}
+
 function LibrarySection() {
   const { data: libraries } = useResource(R.libraries());
   const { data: statuses } = useResource(R.scanStatus());
@@ -518,7 +555,7 @@ function LibrarySection() {
       setStarting(false);
     }
   };
-  return html`<${Group} title="Libraries" description="New files are picked up automatically when the watcher is running.">
+  return html`<${DownloadFolders} /><${Group} title="Libraries" description="New files are picked up automatically when the watcher is running.">
     ${(libraries || []).map((library) => html`<${LibraryRow} key=${library.id} library=${library}
       status=${(statuses || []).find((x) => x.libraryId === library.id)} />`)}
     <div class="set-actions"><span class="set-spacer"></span>

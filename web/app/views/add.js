@@ -1,0 +1,326 @@
+// Add: downloads waiting to become library titles. Nothing is imported on its
+// own. Every release is reviewed here, can be skipped, and files from anywhere
+// on the server (a transcode, say) can be added by hand.
+import { html, useState, useEffect, useRef, useCallback, cx } from "../lib/html.js";
+import { api, q } from "../lib/api.js";
+import { replaceQuery, Link } from "../lib/router.js";
+import { paths, formatBytes } from "../lib/paths.js";
+import { toast } from "../lib/toast.js";
+import { Icon } from "../ui/icons.js";
+import { Empty, ErrorState, Modal } from "../ui/controls.js";
+
+const TABS = [
+  { id: "new", label: "New", statuses: ["new", "partial"] },
+  { id: "review", label: "Needs review", statuses: ["review"] },
+  { id: "skipped", label: "Skipped", statuses: ["skipped"] },
+  { id: "library", label: "In library", statuses: ["in_library"] },
+  { id: "busy", label: "Downloading", statuses: ["busy"] },
+  { id: "ignored", label: "Ignored", statuses: ["ignored"] },
+];
+const KIND_LABEL = { movie: "Movie", episode: "Episode", season: "Season", series: "Seasons", unknown: "Unclear", ignored: "Not a video" };
+const STATUS_TONE = { new: "good", partial: "good", review: "warn", in_library: "muted", skipped: "muted", busy: "muted", ignored: "muted" };
+const PAGE = 80;
+
+const posterUrl = (path, size = "w154") => (path ? `https://image.tmdb.org/t/p/${size}${path}` : "");
+
+function kindLabel(r) {
+  if (r.kind === "season" && r.seasons?.length === 1) return `Season ${r.seasons[0]}`;
+  if (r.kind === "series" && r.seasons?.length) return `Seasons ${r.seasons[0]}–${r.seasons[r.seasons.length - 1]}`;
+  return KIND_LABEL[r.kind] || r.kind;
+}
+
+function Poster({ path, title }) {
+  return html`<span class="inbox-poster">${path ? html`<img src=${posterUrl(path, "w92")} alt="" loading="lazy" decoding="async" />` : html`<span>${(title || "?").slice(0, 1)}</span>`}</span>`;
+}
+
+function ReleaseRow({ release: r, onOpen }) {
+  const title = r.match?.title || r.title || r.entry;
+  const year = r.match?.year || r.year;
+  return html`<li><button type="button" class="inbox-row" onClick=${() => onOpen(r.id)}>
+    <${Poster} path=${r.match?.poster} title=${title} />
+    <span class="inbox-copy">
+      <strong>${title}${year ? html` <small>(${year})</small>` : ""}</strong>
+      <span title=${r.entry}>${r.entry}</span>
+    </span>
+    <span class="inbox-tags">
+      ${r.manual && html`<span class="chip">Added by hand</span>`}
+      ${r.archived && html`<span class="chip">Archive</span>`}
+      <span class="chip">${kindLabel(r)}${r.fileCount > 1 ? ` · ${r.fileCount}` : ""}</span>
+    </span>
+    <span class=${cx("inbox-status", `tone-${STATUS_TONE[r.status]}`)}>${r.statusText}</span>
+    <span class="inbox-size">${formatBytes(r.size)}</span>
+  </button></li>`;
+}
+
+function FileRow({ file: f, isShow, onChange }) {
+  const [season, setSeason] = useState(f.numbered ? String(f.season) : "");
+  const [episode, setEpisode] = useState(f.numbered ? String(f.episode) : "");
+  useEffect(() => { setSeason(f.numbered ? String(f.season) : ""); setEpisode(f.numbered ? String(f.episode) : ""); }, [f.season, f.episode, f.numbered]);
+  const commit = () => {
+    if (season === "" || episode === "") return;
+    const s = Number(season), e = Number(episode);
+    if (f.numbered && s === f.season && e === f.episode) return;
+    onChange(f.source, { season: s, episode: e });
+  };
+  const name = f.source.split("/").pop();
+  return html`<li class=${cx("plan-file", `is-${f.state}`)}>
+    <label class="plan-use" title=${f.excluded ? "Include this file" : "Leave this file out"}>
+      <input type="checkbox" checked=${!f.excluded} aria-label=${`Include ${name}`} onChange=${(e) => onChange(f.source, { excluded: !e.currentTarget.checked })} />
+    </label>
+    ${isShow && html`<span class="plan-num">
+      <label>S<input inputmode="numeric" aria-label="Season" value=${season} disabled=${f.excluded} onInput=${(e) => setSeason(e.currentTarget.value.replace(/\D/g, ""))} onBlur=${commit} onKeyDown=${(e) => e.key === "Enter" && commit()} /></label>
+      <label>E<input inputmode="numeric" aria-label="Episode" value=${episode} disabled=${f.excluded} onInput=${(e) => setEpisode(e.currentTarget.value.replace(/\D/g, ""))} onBlur=${commit} onKeyDown=${(e) => e.key === "Enter" && commit()} /></label>
+    </span>`}
+    <span class="plan-names">
+      <span class="plan-from" title=${f.source}>${f.archive ? "📦 " : ""}${name}</span>
+      ${f.target ? html`<strong class="plan-to" title=${f.target}>${f.target}</strong>` : ""}
+      ${f.note && html`<small>${f.note}</small>`}
+    </span>
+    <span class=${cx("plan-state", `state-${f.state}`)}>${{ new: "New", exists: "Already there", excluded: "Left out", unresolved: "Needs input" }[f.state]}</span>
+  </li>`;
+}
+
+function Candidates({ list, current, onPick }) {
+  if (!list?.length) return null;
+  return html`<ul class="cand-list">
+    ${list.map((c) => {
+      const on = current && current.id === c.id && current.kind === c.kind;
+      return html`<li key=${`${c.kind}:${c.id}`}><button type="button" class=${cx("cand", on && "is-on")} aria-pressed=${on} onClick=${() => onPick(c)}>
+        <${Poster} path=${c.poster} title=${c.title} />
+        <span class="cand-copy">
+          <strong>${c.title}${c.year ? html` <small>(${c.year})</small>` : ""}</strong>
+          ${c.originalTitle && c.originalTitle !== c.title && html`<em>${c.originalTitle}</em>`}
+          <span>${c.kind === "tv" ? "Show" : "Movie"}${c.overview ? ` · ${c.overview}` : ""}</span>
+        </span>
+        ${on && html`<${Icon} name="check" size=${18} />`}
+      </button></li>`;
+    })}
+  </ul>`;
+}
+
+function ReleaseDialog({ id, onClose, onChanged }) {
+  const [detail, setDetail] = useState(null);
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState(null);
+
+  useEffect(() => {
+    let live = true;
+    api(`/api/inbox/releases/${id}`).then((d) => { if (live) { setDetail(d); setQuery(d.title || ""); } }).catch((e) => live && setError(e));
+    return () => { live = false; };
+  }, [id]);
+
+  const save = async (next) => {
+    setBusy(true);
+    try {
+      const d = next === null
+        ? await api(`/api/inbox/releases/${id}/choice`, { method: "DELETE" })
+        : await api(`/api/inbox/releases/${id}/choice`, { method: "PUT", body: next });
+      setDetail(d);
+      setResults(null);
+      onChanged();
+    } catch (e) {
+      toast(`Not saved: ${e.message}`, { tone: "error" });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const choice = detail?.choice || {};
+  const pick = (c) => save({ ...choice, kind: c.kind, tmdbId: c.id });
+  const setKind = (kind) => save({ ...choice, kind, tmdbId: 0 });
+  const setFile = (path, patch) => {
+    const files = { ...(choice.files || {}) };
+    files[path] = { ...(files[path] || {}), ...patch };
+    save({ ...choice, files });
+  };
+  const search = async (e) => {
+    e.preventDefault();
+    const term = query.trim();
+    if (!term) return;
+    const kinds = detail.plan.kind ? [detail.plan.kind] : ["movie", "tv"];
+    setBusy(true);
+    try {
+      const lists = await Promise.all(kinds.map((k) => api(q("/api/inbox/search", { kind: k, q: term }))));
+      setResults(lists.flat());
+    } catch (err) {
+      toast(`Search failed: ${err.message}`, { tone: "error" });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const removeManual = async () => {
+    await api(`/api/inbox/releases/${id}/manual`, { method: "DELETE" });
+    onChanged();
+    onClose();
+  };
+
+  if (error) return html`<${Modal} title="Release" onClose=${onClose}><${ErrorState} error=${error} /><//>`;
+  if (!detail) return html`<${Modal} title="Loading…" onClose=${onClose}><div class="set-loading"></div><//>`;
+  const plan = detail.plan;
+  const isShow = plan.kind === "tv";
+  const skipped = Boolean(choice.skip);
+  const list = results ?? detail.candidates;
+  return html`<${Modal} title=${detail.match?.title || detail.title || detail.entry} onClose=${onClose} class="modal-wide">
+    <div class=${cx("review", busy && "is-busy")}>
+      <p class="review-entry" title=${`${detail.folder}/${detail.entry}`}>${detail.entry}</p>
+      <p class=${cx("inbox-status", `tone-${STATUS_TONE[detail.status]}`)}>${detail.statusText}</p>
+      ${detail.problems?.length > 0 && html`<ul class="review-problems">${detail.problems.map((p) => html`<li key=${p}>${p}</li>`)}</ul>`}
+      ${detail.matchError && html`<p class="set-result is-error">TMDb: ${detail.matchError}</p>`}
+
+      ${detail.kind !== "ignored" && html`
+        <section>
+          <header class="review-head"><h3>What is it?</h3>
+            <span class="segmented" role="group" aria-label="Type">
+              <button type="button" class=${cx(plan.kind === "movie" && "is-on")} aria-pressed=${plan.kind === "movie"} onClick=${() => setKind("movie")}>Movie</button>
+              <button type="button" class=${cx(isShow && "is-on")} aria-pressed=${isShow} onClick=${() => setKind("tv")}>Show</button>
+            </span>
+          </header>
+          <form class="review-search" onSubmit=${search}>
+            <input type="search" aria-label="Search TMDb" placeholder="Search TMDb" value=${query} onInput=${(e) => setQuery(e.currentTarget.value)} />
+            <button type="submit" class="btn btn-ghost" disabled=${busy}><${Icon} name="search" size=${16} /> Search</button>
+          </form>
+          <${Candidates} list=${list} current=${detail.match} onPick=${pick} />
+          ${list && !list.length && html`<p class="review-none">No matches. Try another spelling.</p>`}
+        </section>
+        <section>
+          <header class="review-head"><h3>Files and final names</h3>
+            <span class="plan-count">${plan.new} new${plan.existing ? ` · ${plan.existing} already there` : ""}${plan.unresolved ? ` · ${plan.unresolved} need input` : ""}</span>
+          </header>
+          ${plan.root && plan.folder && html`<p class="plan-root" title=${plan.root}>${plan.existsAs ? "Into existing: " : "New folder: "}<code>${plan.folder}</code></p>`}
+          <ul class="plan-files">${plan.files.map((f) => html`<${FileRow} key=${f.source} file=${f} isShow=${isShow} onChange=${setFile} />`)}</ul>
+        </section>`}
+      ${detail.kind === "ignored" && html`<p class="review-none">${detail.reason}</p>`}
+    </div>
+    <footer class="review-foot">
+      <button type="button" class="btn btn-ghost" disabled=${busy} onClick=${() => save({ ...choice, skip: !skipped })}>${skipped ? "Bring back" : "Skip"}</button>
+      ${detail.choice && html`<button type="button" class="btn btn-text" disabled=${busy} onClick=${() => save(null)}>Reset my changes</button>`}
+      ${detail.manual && html`<button type="button" class="btn btn-text" onClick=${removeManual}>Remove from inbox</button>`}
+      <span class="set-spacer"></span>
+      ${plan.blockers?.[0] && html`<span class="review-block">${plan.blockers[0]}</span>`}
+      <button type="button" class="btn btn-primary" disabled title="Adding to the library comes in the next step">Add to library</button>
+    </footer>
+  <//>`;
+}
+
+function BrowseDialog({ onClose, onAdded }) {
+  const [state, setState] = useState(null);
+  const [error, setError] = useState("");
+  const [adding, setAdding] = useState(false);
+  const open = useCallback(async (path) => {
+    setError("");
+    try {
+      setState(await api(q("/api/inbox/browse", { path })));
+    } catch (e) {
+      setError(e.message);
+    }
+  }, []);
+  useEffect(() => { open(""); }, []);
+  const add = async (path) => {
+    setAdding(true);
+    setError("");
+    try {
+      const { id } = await api("/api/inbox/manual", { method: "POST", body: { path } });
+      onAdded(id);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setAdding(false);
+    }
+  };
+  return html`<${Modal} title="Add from elsewhere" onClose=${onClose} class="modal-wide">
+    <p class="browse-help">Pick a file or folder on the server, like a finished transcode. It's only read and stays where it is.</p>
+    ${state && html`<div class="browse-roots">${state.roots.map((r) => html`<button type="button" key=${r} class=${cx("chip-btn", state.path.startsWith(r) && "is-on")} onClick=${() => open(r)}>${r}</button>`)}</div>
+    <div class="browse-path">
+      <button type="button" class="btn btn-icon" aria-label="Up one folder" disabled=${!state.parent} onClick=${() => open(state.parent)}><${Icon} name="chevronLeft" size=${18} /></button>
+      <code title=${state.path}>${state.path}</code>
+      <button type="button" class="btn btn-ghost" disabled=${adding} onClick=${() => add(state.path)}>Add this folder</button>
+    </div>`}
+    ${error && html`<p class="set-result is-error" role="alert">${error}</p>`}
+    ${state && html`<ul class="browse-list">
+      ${state.entries.length === 0 && html`<li class="review-none">No folders, videos or archives here.</li>`}
+      ${state.entries.map((e) => html`<li key=${e.path}>
+        ${e.dir
+          ? html`<button type="button" class="browse-name" onClick=${() => open(e.path)}><${Icon} name="layers" size=${16} /> <span>${e.name}</span></button>`
+          : html`<span class="browse-name is-file"><${Icon} name="film" size=${16} /> <span>${e.name}</span><small>${formatBytes(e.size)}</small></span>`}
+        <button type="button" class="btn btn-text" disabled=${adding} onClick=${() => add(e.path)}>Add</button>
+      </li>`)}
+    </ul>`}
+  <//>`;
+}
+
+export function AddView({ query, user }) {
+  const [state, setState] = useState(null);
+  const [error, setError] = useState(null);
+  const [openId, setOpenId] = useState(null);
+  const [browsing, setBrowsing] = useState(false);
+  const [shown, setShown] = useState(PAGE);
+  const sentinel = useRef(null);
+  const tab = query.get("tab") || "new";
+  const filter = query.get("q") || "";
+
+  const load = useCallback(async () => {
+    try {
+      setState(await api("/api/inbox"));
+      setError(null);
+    } catch (e) {
+      setError(e);
+    }
+  }, []);
+  useEffect(() => { load(); }, []);
+  const working = state?.scanning || state?.matching;
+  useEffect(() => {
+    if (!working) return undefined;
+    const t = setInterval(load, 1500);
+    return () => clearInterval(t);
+  }, [working]);
+  useEffect(() => { setShown(PAGE); window.scrollTo(0, 0); }, [tab]);
+
+  const active = TABS.find((t) => t.id === tab) || TABS[0];
+  const needle = filter.trim().toLowerCase();
+  const rows = (state?.releases || []).filter((r) => active.statuses.includes(r.status)
+    && (!needle || r.entry.toLowerCase().includes(needle) || (r.match?.title || "").toLowerCase().includes(needle) || (r.title || "").toLowerCase().includes(needle)));
+
+  useEffect(() => {
+    const el = sentinel.current;
+    if (!el || shown >= rows.length) return undefined;
+    const io = new IntersectionObserver((e) => { if (e.some((x) => x.isIntersecting)) setShown((n) => n + PAGE); }, { rootMargin: "800px 0px" });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [shown, rows.length]);
+
+  if (!user?.isAdmin) return html`<main class="page"><${Empty} title="Admins only" /></main>`;
+  const rescan = async () => {
+    await api("/api/inbox/scan", { method: "POST" }).catch(() => {});
+    setTimeout(load, 200);
+  };
+  const count = (t) => t.statuses.reduce((n, s) => n + (state?.counts?.[s] || 0), 0);
+  return html`<main class="page add">
+    <header class="page-head add-head">
+      <h1 class="display">Add</h1>
+      <span class="add-actions">
+        <button type="button" class="btn btn-ghost" disabled=${working} onClick=${rescan}>${state?.scanning ? "Scanning…" : "Rescan"}</button>
+        <button type="button" class="btn btn-primary" onClick=${() => setBrowsing(true)}>Add from elsewhere</button>
+      </span>
+    </header>
+    ${error && html`<${ErrorState} error=${error} retry=${load} />`}
+    ${state && !state.folders.length && html`<div class="set-result">No download folder set yet. <${Link} href=${paths.settings("library")}>Choose one in Settings → Library<//>.</div>`}
+    ${state && !state.tmdb && html`<div class="set-result is-error">TMDb isn't configured, so releases can't be matched.</div>`}
+    ${state?.error && html`<div class="set-result is-error">${state.error}</div>`}
+    ${state?.matching && html`<div class="add-progress" role="status"><span>Matching ${state.matchDone} of ${state.matchTotal}</span>
+      <div><span style=${`width:${state.matchTotal ? (state.matchDone / state.matchTotal) * 100 : 0}%`}></span></div></div>`}
+    <div class="add-bar">
+      <nav class="tabs" aria-label="Inbox">
+        ${TABS.map((t) => html`<button type="button" key=${t.id} class=${cx("tab", t.id === active.id && "is-active")} aria-current=${t.id === active.id ? "true" : undefined}
+          onClick=${() => replaceQuery({ tab: t.id === "new" ? "" : t.id })}>${t.label} <span class="count">${count(t)}</span></button>`)}
+      </nav>
+      <input class="add-filter" type="search" placeholder="Filter" aria-label="Filter this list" value=${filter} onInput=${(e) => replaceQuery({ q: e.currentTarget.value })} />
+    </div>
+    ${!state && !error ? html`<div class="set-loading"></div>`
+      : state && !rows.length ? html`<${Empty} title=${state.scanning ? "Scanning…" : "Nothing here"} />`
+      : html`<ul class="inbox-list">${rows.slice(0, shown).map((r) => html`<${ReleaseRow} key=${r.id} release=${r} onOpen=${setOpenId} />`)}</ul>`}
+    <div ref=${sentinel} class="sentinel" aria-hidden="true"></div>
+    ${openId && html`<${ReleaseDialog} key=${openId} id=${openId} onClose=${() => setOpenId(null)} onChanged=${load} />`}
+    ${browsing && html`<${BrowseDialog} onClose=${() => setBrowsing(false)} onAdded=${(id) => { setBrowsing(false); load(); setOpenId(id); }} />`}
+  </main>`;
+}

@@ -571,6 +571,24 @@ CREATE TABLE IF NOT EXISTS app_updates (
 			completed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			PRIMARY KEY(library_id, name)
 		)`,
+		`CREATE TABLE IF NOT EXISTS app_settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS organizer_cache (
+			key TEXT PRIMARY KEY,
+			payload TEXT NOT NULL,
+			fetched_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE TABLE IF NOT EXISTS organizer_choices (
+			release_id TEXT PRIMARY KEY,
+			choice_json TEXT NOT NULL,
+			updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE TABLE IF NOT EXISTS organizer_manual (
+			path TEXT PRIMARY KEY,
+			added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`,
 		`ALTER TABLE scan_state ADD COLUMN files_seen INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE scan_state ADD COLUMN media_found INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE scan_state ADD COLUMN items_imported INTEGER NOT NULL DEFAULT 0`,

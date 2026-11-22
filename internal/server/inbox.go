@@ -1,0 +1,219 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"popcorn/internal/media"
+	"popcorn/internal/organizer"
+)
+
+// The inbox: downloads waiting to become library titles. All of it is
+// admin-only. So far it only reads the download folders and plans names;
+// nothing here writes to a download or to the library.
+
+const inboxMaxAge = 5 * time.Minute
+
+type organizerTMDb struct{ app *App }
+
+func (t organizerTMDb) Get(ctx context.Context, path string, values url.Values, dest any) error {
+	return t.app.tmdbGet(ctx, path, values, dest)
+}
+
+func (a *App) startOrganizer() {
+	if a.store == nil {
+		return
+	}
+	var tmdb organizer.TMDb
+	if a.tmdbConfigured() {
+		tmdb = organizerTMDb{a}
+	}
+	a.organizer = organizer.New(a.ctx, organizer.Options{
+		DB:        a.store.DB(),
+		Log:       a.log,
+		TMDb:      tmdb,
+		Libraries: a.cfg.Libraries,
+		Items:     func(ctx context.Context) ([]media.Item, error) { return a.store.AllItems(ctx) },
+		ShowNFO: func(ctx context.Context, libraryID, show string) string {
+			path, _ := a.store.ShowNFOPath(ctx, libraryID, show)
+			return path
+		},
+		Lister: organizer.NewShellLister(),
+	})
+}
+
+func (a *App) requireInbox(w http.ResponseWriter, r *http.Request) bool {
+	if _, ok := a.requireAdmin(w, r); !ok {
+		return false
+	}
+	if a.organizer == nil {
+		http.Error(w, "inbox unavailable", http.StatusServiceUnavailable)
+		return false
+	}
+	return true
+}
+
+func (a *App) inboxState(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	a.organizer.RefreshIfStale(a.ctx, inboxMaxAge)
+	writeJSON(w, http.StatusOK, a.organizer.State())
+}
+
+func (a *App) inboxScan(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	a.organizer.Refresh(a.ctx)
+	w.WriteHeader(http.StatusAccepted)
+}
+
+func (a *App) inboxSettings(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"folders": a.organizer.Folders()})
+}
+
+func (a *App) inboxSettingsSave(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	var in struct {
+		Folders []string `json:"folders"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	if err := a.organizer.SetFolders(r.Context(), in.Folders); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	a.organizer.Refresh(a.ctx)
+	writeJSON(w, http.StatusOK, map[string]any{"folders": a.organizer.Folders()})
+}
+
+func (a *App) inboxSearch(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	kind := r.URL.Query().Get("kind")
+	if q == "" || (kind != "movie" && kind != "tv") {
+		http.Error(w, "q and kind are required", http.StatusBadRequest)
+		return
+	}
+	year, _ := strconv.Atoi(r.URL.Query().Get("year"))
+	list, err := a.organizer.Search(r.Context(), kind, q, year)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	if list == nil {
+		list = []organizer.Candidate{}
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (a *App) inboxBrowse(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	out, err := a.organizer.Browse(r.URL.Query().Get("path"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (a *App) inboxManualAdd(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	var in struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	id, err := a.organizer.AddManual(r.Context(), in.Path)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"id": id})
+}
+
+func (a *App) inboxManualRemove(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	if err := a.organizer.RemoveManual(r.Context(), r.PathValue("id")); err != nil {
+		inboxError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *App) inboxRelease(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	detail, err := a.organizer.Detail(r.Context(), r.PathValue("id"))
+	if err != nil {
+		inboxError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (a *App) inboxChoiceSave(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	var choice organizer.Choice
+	if err := json.NewDecoder(r.Body).Decode(&choice); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	a.inboxApplyChoice(w, r, &choice)
+}
+
+func (a *App) inboxChoiceDelete(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	a.inboxApplyChoice(w, r, nil)
+}
+
+func (a *App) inboxApplyChoice(w http.ResponseWriter, r *http.Request, choice *organizer.Choice) {
+	id := r.PathValue("id")
+	if err := a.organizer.SetChoice(r.Context(), id, choice); err != nil {
+		inboxError(w, err)
+		return
+	}
+	detail, err := a.organizer.Detail(r.Context(), id)
+	if err != nil {
+		inboxError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func inboxError(w http.ResponseWriter, err error) {
+	if errors.Is(err, organizer.ErrNotFound) {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	http.Error(w, err.Error(), http.StatusBadRequest)
+}

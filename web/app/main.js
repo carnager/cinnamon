@@ -13,6 +13,7 @@ import { DetailView, prefetchDetail } from "./views/detail.js";
 import { ShowView, prefetchShow } from "./views/show.js";
 import { SearchView, WatchlistView, HistoryView, ActorView } from "./views/lists.js";
 import { SettingsView } from "./views/settings.js";
+import { AddView } from "./views/add.js";
 import { startScanPolling, stopScanPolling } from "./lib/scan.js";
 import { WatchView } from "./views/watch.js";
 
@@ -51,6 +52,11 @@ setRoutes([
   },
   { name: "search", match: (p) => (p[0] === "search" ? {} : null), view: (_, loc) => html`<${SearchView} query=${loc.query} />` },
   { name: "watchlist", match: (p) => (p[0] === "watchlist" ? {} : null), view: () => html`<${WatchlistView} />` },
+  {
+    name: "add",
+    match: (p) => (p[0] === "add" ? {} : null),
+    view: (_, loc, user) => html`<${AddView} query=${loc.query} user=${user} />`,
+  },
   { name: "history", match: (p) => (p[0] === "history" ? {} : null), view: () => html`<${HistoryView} />` },
   {
     name: "actor",

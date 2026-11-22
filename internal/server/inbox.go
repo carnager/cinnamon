@@ -47,6 +47,7 @@ func (a *App) startOrganizer() {
 		},
 		Lister:    organizer.NewShellLister(),
 		FanartKey: a.cfg.FanartAPIKey,
+		FFprobe:   a.cfg.FFprobePath,
 		ScanPaths: func(lib config.Library, paths []string) { a.enqueueScopedScan(lib, paths) },
 		Indexed: func(ctx context.Context, paths []string) bool {
 			items, err := a.store.ItemsByPaths(ctx, paths)
@@ -211,6 +212,18 @@ func (a *App) inboxRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, detail)
+}
+
+func (a *App) inboxInfo(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	info, err := a.organizer.Info(r.Context(), r.PathValue("id"))
+	if err != nil {
+		inboxError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
 }
 
 func (a *App) inboxPreview(w http.ResponseWriter, r *http.Request) {

@@ -117,6 +117,8 @@ type Options struct {
 	FetchImage func(ctx context.Context, path string) ([]byte, error)
 	// FetchTheme returns a show's theme by TVDB id, nil if there is none.
 	FetchTheme func(ctx context.Context, tvdb int) ([]byte, error)
+	// FFprobe is the ffprobe binary, for the release details.
+	FFprobe string
 	// FanartKey enables fanart.tv as the first source for logos.
 	FanartKey   string
 	FetchFanart func(ctx context.Context, kind string, id int) (fanartArt, error)
@@ -140,6 +142,8 @@ type Service struct {
 	fetchFanart func(ctx context.Context, kind string, id int) (fanartArt, error)
 	wake        chan struct{}
 	running     *runningJob
+	ffprobe     string
+	info        infoCache
 	baseCtx     context.Context // the server's lifetime; scans outlive any request or job
 
 	mu         sync.RWMutex
@@ -169,6 +173,10 @@ func New(ctx context.Context, opts Options) *Service {
 		scanPaths: opts.ScanPaths, indexed: opts.Indexed, probe: opts.Probe, fetchImage: opts.FetchImage, fetchTheme: opts.FetchTheme,
 	}
 	s.baseCtx = ctx
+	s.ffprobe = opts.FFprobe
+	if s.ffprobe == "" {
+		s.ffprobe = "ffprobe"
+	}
 	if s.probe == nil {
 		s.probe = probeVideo
 	}

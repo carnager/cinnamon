@@ -80,6 +80,47 @@ function FileRow({ file: f, isShow, onChange }) {
   </li>`;
 }
 
+const languageNames = (() => {
+  try { return new Intl.DisplayNames(["en"], { type: "language" }); } catch { return null; }
+})();
+const languageName = (code) => {
+  if (!code) return "Unknown";
+  try { return languageNames?.of(code) || code; } catch { return code; }
+};
+const formatRuntime = (s) => {
+  const m = Math.round(s / 60);
+  return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m} min`;
+};
+const formatBitrate = (b) => `${(b / 1e6).toFixed(b >= 1e7 ? 0 : 1)} Mbit/s`;
+
+// What is in the download, as opposed to what the title is about.
+function ReleaseInfo({ id, version }) {
+  const [info, setInfo] = useState(null);
+  useEffect(() => {
+    let live = true;
+    api(`/api/inbox/releases/${id}/info`).then((i) => live && setInfo(i)).catch(() => live && setInfo({ failed: true }));
+    return () => { live = false; };
+  }, [id, version]);
+  if (!info) return html`<section class="release-info is-loading" aria-busy="true"><h3>This download</h3><div class="release-skeleton"></div></section>`;
+  if (info.failed) return null;
+  const d = info.details;
+  const facts = [formatBytes(info.size), `${info.files} file${info.files === 1 ? "" : "s"}`, info.archived && "Archive"].filter(Boolean);
+  const video = d ? [d.resolution, d.codec, d.hdr, d.seconds > 0 && formatRuntime(d.seconds), d.bitrate > 0 && formatBitrate(d.bitrate)].filter(Boolean) : [];
+  return html`<section class="release-info">
+    <h3>This download</h3>
+    <p class="release-facts">${facts.join(" · ")}</p>
+    ${video.length > 0 && html`<p class="release-tags">${video.map((v) => html`<span key=${v}>${v}</span>`)}</p>`}
+    ${d && html`<dl>
+      <dt>Audio</dt>
+      <dd>${d.audio?.length ? d.audio.map((a, i) => html`<span key=${i}>${languageName(a.language)} <small>${a.codec}${a.channels ? ` ${a.channels}` : ""}</small></span>`) : "None"}</dd>
+      <dt>Subtitles</dt>
+      <dd>${d.subtitles?.length ? d.subtitles.map((t, i) => html`<span key=${i}>${languageName(t.language)}${t.forced ? html` <small>forced</small>` : ""}</span>`) : "None"}</dd>
+    </dl>`}
+    ${info.files > 1 && info.sample && d && html`<p class="release-note" title=${info.sample}>Tracks from the largest file</p>`}
+    ${info.note && html`<p class="release-note">${info.note}</p>`}
+  </section>`;
+}
+
 function TitlePreview({ match }) {
   const [state, setState] = useState(null);
   useEffect(() => {
@@ -269,6 +310,7 @@ function ReleaseDialog({ id, jobs, onClose, onChanged }) {
           </form>
           <${Candidates} list=${list} current=${detail.match} onPick=${pick} />
           ${list && !list.length && html`<p class="review-none">No matches. Try another spelling.</p>`}
+          <${ReleaseInfo} id=${id} version=${JSON.stringify(choice.files || {})} />
         </section>
         ${detail.match ? html`<${TitlePreview} match=${detail.match} />` : html`<p class="review-none review-nopick">Pick a match to see its story and cast.</p>`}
         </div>

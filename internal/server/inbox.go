@@ -226,6 +226,72 @@ func (a *App) inboxInfo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, info)
 }
 
+func (a *App) upkeepState(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	writeJSON(w, http.StatusOK, a.organizer.UpkeepState())
+}
+
+func (a *App) upkeepAudit(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	if err := a.organizer.StartAudit(); err != nil {
+		inboxError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, a.organizer.UpkeepState())
+}
+
+func (a *App) upkeepFill(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	var body struct {
+		All bool     `json:"all"`
+		IDs []string `json:"ids"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil || (!body.All && len(body.IDs) == 0) {
+		http.Error(w, "choose titles or all", http.StatusBadRequest)
+		return
+	}
+	if body.All {
+		body.IDs = nil
+	}
+	if err := a.organizer.StartFill(body.IDs); err != nil {
+		inboxError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, a.organizer.UpkeepState())
+}
+
+func (a *App) upkeepRatings(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	var body struct {
+		Dry bool `json:"dry"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	if err := a.organizer.StartRatings(body.Dry); err != nil {
+		inboxError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, a.organizer.UpkeepState())
+}
+
+func (a *App) upkeepCancel(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	a.organizer.CancelUpkeep()
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (a *App) inboxPreview(w http.ResponseWriter, r *http.Request) {
 	if !a.requireInbox(w, r) {
 		return

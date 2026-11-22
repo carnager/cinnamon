@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -119,6 +120,8 @@ type Options struct {
 	FetchTheme func(ctx context.Context, tvdb int) ([]byte, error)
 	// FFprobe is the ffprobe binary, for the release details.
 	FFprobe string
+	// FetchIMDb returns IMDb's gzipped ratings export.
+	FetchIMDb func(ctx context.Context) (io.ReadCloser, error)
 	// FanartKey enables fanart.tv as the first source for logos.
 	FanartKey   string
 	FetchFanart func(ctx context.Context, kind string, id int) (fanartArt, error)
@@ -144,6 +147,8 @@ type Service struct {
 	running     *runningJob
 	ffprobe     string
 	info        infoCache
+	upkeep      upkeepRuntime
+	fetchIMDb   func(ctx context.Context) (io.ReadCloser, error)
 	baseCtx     context.Context // the server's lifetime; scans outlive any request or job
 
 	mu         sync.RWMutex
@@ -173,6 +178,10 @@ func New(ctx context.Context, opts Options) *Service {
 		scanPaths: opts.ScanPaths, indexed: opts.Indexed, probe: opts.Probe, fetchImage: opts.FetchImage, fetchTheme: opts.FetchTheme,
 	}
 	s.baseCtx = ctx
+	s.fetchIMDb = opts.FetchIMDb
+	if s.fetchIMDb == nil {
+		s.fetchIMDb = downloadIMDbRatings
+	}
 	s.ffprobe = opts.FFprobe
 	if s.ffprobe == "" {
 		s.ffprobe = "ffprobe"

@@ -186,6 +186,89 @@ function JobProgress({ job }) {
   </div>`;
 }
 
+const EXTRA_LABELS = [["actors", "actor images"], ["poster", "posters"], ["fanart", "backgrounds"], ["logo", "logos"], ["stills", "episode previews"], ["seasons", "season posters"], ["theme", "theme songs"]];
+
+function missingText(m) {
+  return EXTRA_LABELS.filter(([k]) => m[k] > 0).map(([k, label]) => `${m[k].toLocaleString()} ${label}`).join(" · ");
+}
+
+function taskResult(t) {
+  if (t.error) return `Failed: ${t.error}`;
+  const stop = t.cancelled ? "Stopped. " : "";
+  if (t.kind === "extras") {
+    return `${stop}${t.added.toLocaleString()} images added${t.unavailable ? `, ${t.unavailable.toLocaleString()} not available online` : ""}${t.failed ? `, ${t.failed.toLocaleString()} failed` : ""}.`;
+  }
+  const n = (t.changed || 0).toLocaleString();
+  return `${stop}${t.dry ? `${n} NFO files would get new ratings` : `${n} NFO files updated`}${t.failed ? `, ${t.failed.toLocaleString()} failed` : ""}.`;
+}
+
+function UpkeepDialog({ onClose }) {
+  const [st, setSt] = useState(null);
+  const [filter, setFilter] = useState("");
+  const load = useCallback(() => api("/api/inbox/upkeep").then((s) => { setSt(s); return s; }), []);
+  const post = async (path, body) => {
+    try {
+      setSt(await api(`/api/inbox/upkeep/${path}`, { method: "POST", body }));
+    } catch (e) {
+      toast(e.message, { tone: "error" });
+    }
+  };
+  useEffect(() => {
+    load().then((s) => { if (!s.audit.at && !s.audit.auditing && !s.task?.running) post("audit", {}); }).catch(() => {});
+  }, []);
+  const running = Boolean(st?.task?.running);
+  const busy = running || Boolean(st?.audit.auditing);
+  useEffect(() => {
+    if (!busy) return undefined;
+    const t = setInterval(() => load().catch(() => {}), 1000);
+    return () => clearInterval(t);
+  }, [busy]);
+  if (!st) return html`<${Modal} title="Library upkeep" onClose=${onClose}><div class="set-loading"></div><//>`;
+  const { audit, task } = st;
+  const total = EXTRA_LABELS.reduce((sum, [k]) => sum + audit.totals[k], 0);
+  const needle = filter.trim().toLowerCase();
+  const rows = audit.list.filter((t) => !needle || t.title.toLowerCase().includes(needle));
+  const dryDone = task && !task.running && task.kind === "ratings" && task.dry && !task.error && !task.cancelled;
+  return html`<${Modal} title="Library upkeep" onClose=${onClose} class="modal-wide">
+    <div class="upkeep">
+      ${running && html`<div class="upkeep-progress">
+        <${JobProgress} job=${{ status: "running", stage: task.stage, done: task.done, total: task.total }} />
+        <button type="button" class="btn btn-text" onClick=${() => post("cancel", {}).then(load)}>Stop</button>
+        ${task.current && html`<small>${task.current}</small>`}
+      </div>`}
+      ${task && !task.running && html`<p class=${cx("upkeep-result", task.error && "is-error")}>${taskResult(task)}</p>`}
+      <section>
+        <header class="review-head"><h3>Missing images</h3>
+          <button type="button" class="btn btn-text" disabled=${busy} onClick=${() => post("audit", {})}>${audit.auditing ? "Checking…" : "Check again"}</button>
+        </header>
+        ${audit.error && html`<p class="set-result is-error">${audit.error}</p>`}
+        ${audit.auditing && !audit.at && html`<p class="review-none">Checking your library…</p>`}
+        ${audit.at && html`<p class="upkeep-sum">${total ? missingText(audit.totals) : "Nothing is missing."}</p>
+          <p class="review-none">Saved into each title's own folder. Existing files are never replaced.</p>`}
+        ${total > 0 && html`<div class="upkeep-bar">
+          <input type="search" aria-label="Filter titles" placeholder=${`Filter ${audit.list.length.toLocaleString()} titles`} value=${filter} onInput=${(e) => setFilter(e.currentTarget.value)} />
+          <button type="button" class="btn btn-primary" disabled=${busy} onClick=${() => post("extras", { all: true })}>Fill in all</button>
+        </div>
+        <ul class="upkeep-list">
+          ${rows.slice(0, 150).map((t) => html`<li key=${t.id}>
+            <span><strong>${t.title}${t.year ? html` <small>(${t.year})</small>` : ""}</strong><small>${missingText(t.missing)}</small></span>
+            <button type="button" class="btn btn-ghost" disabled=${busy} onClick=${() => post("extras", { ids: [t.id] })}>Fill in</button>
+          </li>`)}
+          ${rows.length > 150 && html`<li class="review-none">${(rows.length - 150).toLocaleString()} more. Filter to find one.</li>`}
+        </ul>`}
+      </section>
+      <section>
+        <header class="review-head"><h3>IMDb and TMDb ratings</h3></header>
+        <p class="review-none">Updates the ratings inside your NFO files and changes nothing else in them. Check first to see how many would change.</p>
+        <div class="upkeep-actions">
+          <button type="button" class="btn btn-ghost" disabled=${busy} onClick=${() => post("ratings", { dry: true })}>Check ratings</button>
+          <button type="button" class="btn btn-primary" disabled=${busy || !dryDone || !task.changed} onClick=${() => post("ratings", { dry: false })}>${dryDone && task.changed ? `Update ${task.changed.toLocaleString()} files` : "Update ratings"}</button>
+        </div>
+      </section>
+    </div>
+  <//>`;
+}
+
 function JobsPanel({ jobs, onCancel, onOpen }) {
   const active = jobs.filter(jobActive);
   const recent = jobs.filter((j) => !jobActive(j) && j.status !== "cancelled").slice(0, 3);
@@ -393,6 +476,7 @@ export function AddView({ query, user }) {
   const [error, setError] = useState(null);
   const [openId, setOpenId] = useState(null);
   const [browsing, setBrowsing] = useState(false);
+  const [upkeep, setUpkeep] = useState(false);
   const [shown, setShown] = useState(PAGE);
   const sentinel = useRef(null);
   const tab = query.get("tab") || "new";
@@ -447,6 +531,7 @@ export function AddView({ query, user }) {
       <h1 class="display">Add</h1>
       <span class="add-actions">
         <button type="button" class="btn btn-ghost" disabled=${working} onClick=${rescan}>${state?.scanning ? "Scanning…" : "Rescan"}</button>
+        <button type="button" class="btn btn-ghost" onClick=${() => setUpkeep(true)}>Library upkeep</button>
         <button type="button" class="btn btn-primary" onClick=${() => setBrowsing(true)}>Add from elsewhere</button>
       </span>
     </header>
@@ -475,6 +560,7 @@ export function AddView({ query, user }) {
       : html`<ul class="inbox-list">${rows.slice(0, shown).map((r) => html`<${ReleaseRow} key=${r.id} release=${r} onOpen=${setOpenId} />`)}</ul>`}
     <div ref=${sentinel} class="sentinel" aria-hidden="true"></div>
     ${openId && html`<${ReleaseDialog} key=${openId} id=${openId} jobs=${state?.jobs || []} onClose=${() => setOpenId(null)} onChanged=${load} />`}
+    ${upkeep && html`<${UpkeepDialog} onClose=${() => setUpkeep(false)} />`}
     ${browsing && html`<${BrowseDialog} onClose=${() => setBrowsing(false)} onAdded=${(id) => { setBrowsing(false); load(); setOpenId(id); }} />`}
   </main>`;
 }

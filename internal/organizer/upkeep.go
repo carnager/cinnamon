@@ -1,0 +1,779 @@
+package organizer
+
+import (
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"popcorn/internal/config"
+	"popcorn/internal/media"
+)
+
+// Library upkeep: fill in missing images and refresh ratings for titles that
+// are already in the library. Everything is stored in the title's own folder,
+// so the library stays rebuildable without lookups.
+
+const (
+	TaskExtras  = "extras"
+	TaskRatings = "ratings"
+)
+
+var ErrUpkeepBusy = errors.New("library upkeep is already running")
+
+// MissingCounts says what a title or the library lacks.
+type MissingCounts struct {
+	Poster  int `json:"poster"`
+	Fanart  int `json:"fanart"`
+	Logo    int `json:"logo"`
+	Theme   int `json:"theme"`
+	Actors  int `json:"actors"`
+	Seasons int `json:"seasons"`
+	Stills  int `json:"stills"`
+}
+
+func (m MissingCounts) total() int {
+	return m.Poster + m.Fanart + m.Logo + m.Theme + m.Actors + m.Seasons + m.Stills
+}
+
+func (m *MissingCounts) add(o MissingCounts) {
+	m.Poster += o.Poster
+	m.Fanart += o.Fanart
+	m.Logo += o.Logo
+	m.Theme += o.Theme
+	m.Actors += o.Actors
+	m.Seasons += o.Seasons
+	m.Stills += o.Stills
+}
+
+type UpkeepTitle struct {
+	ID      string        `json:"id"`
+	Kind    string        `json:"kind"`
+	Title   string        `json:"title"`
+	Year    int           `json:"year,omitempty"`
+	Missing MissingCounts `json:"missing"`
+}
+
+type UpkeepAudit struct {
+	Auditing bool          `json:"auditing"`
+	At       string        `json:"at,omitempty"`
+	Error    string        `json:"error,omitempty"`
+	Titles   int           `json:"titles"`
+	Totals   MissingCounts `json:"totals"`
+	List     []UpkeepTitle `json:"list"`
+}
+
+// UpkeepTask is the running or last finished action.
+type UpkeepTask struct {
+	Kind        string `json:"kind"`
+	Running     bool   `json:"running"`
+	Dry         bool   `json:"dry,omitempty"`
+	Stage       string `json:"stage,omitempty"`
+	Done        int    `json:"done"`
+	Total       int    `json:"total"`
+	Current     string `json:"current,omitempty"`
+	Added       int    `json:"added,omitempty"`
+	Changed     int    `json:"changed,omitempty"`
+	Unchanged   int    `json:"unchanged,omitempty"`
+	Unavailable int    `json:"unavailable,omitempty"`
+	Failed      int    `json:"failed,omitempty"`
+	Cancelled   bool   `json:"cancelled,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+type UpkeepState struct {
+	Audit UpkeepAudit `json:"audit"`
+	Task  *UpkeepTask `json:"task,omitempty"`
+}
+
+type actorRef struct{ name, thumb string }
+
+type episodeRef struct {
+	season, episode int
+	video           string
+}
+
+type upkeepTitle struct {
+	UpkeepTitle
+	lib      config.Library
+	item     media.Item
+	dir      string
+	nfo      string
+	tmdb     int
+	tvdb     int
+	imdb     string
+	actors   []actorRef
+	seasons  []int
+	stills   []episodeRef
+	episodes []episodeRef
+	seasonOf map[int]string // season number -> folder
+}
+
+type upkeepRuntime struct {
+	mu     sync.Mutex
+	audit  UpkeepAudit
+	titles map[string]*upkeepTitle
+	task   *UpkeepTask
+	cancel context.CancelFunc
+}
+
+// UpkeepState is what the dialog shows.
+func (s *Service) UpkeepState() UpkeepState {
+	s.upkeep.mu.Lock()
+	defer s.upkeep.mu.Unlock()
+	st := UpkeepState{Audit: s.upkeep.audit}
+	if st.Audit.List == nil {
+		st.Audit.List = []UpkeepTitle{}
+	}
+	if s.upkeep.task != nil {
+		t := *s.upkeep.task
+		st.Task = &t
+	}
+	return st
+}
+
+func (s *Service) bump(f func(*UpkeepTask)) {
+	s.upkeep.mu.Lock()
+	defer s.upkeep.mu.Unlock()
+	if s.upkeep.task != nil {
+		f(s.upkeep.task)
+	}
+}
+
+// StartAudit looks through the library for what is missing. It only reads.
+func (s *Service) StartAudit() error {
+	s.upkeep.mu.Lock()
+	defer s.upkeep.mu.Unlock()
+	if s.upkeep.audit.Auditing || (s.upkeep.task != nil && s.upkeep.task.Running) {
+		return ErrUpkeepBusy
+	}
+	s.upkeep.audit.Auditing = true
+	go s.runAudit(s.baseCtx)
+	return nil
+}
+
+func (s *Service) runAudit(ctx context.Context) {
+	titles, err := s.upkeepScan(ctx)
+	s.upkeep.mu.Lock()
+	defer s.upkeep.mu.Unlock()
+	a := UpkeepAudit{List: []UpkeepTitle{}}
+	if err != nil {
+		a.Error = err.Error()
+		s.upkeep.audit = a
+		return
+	}
+	s.upkeep.titles = make(map[string]*upkeepTitle, len(titles))
+	for _, t := range titles {
+		s.upkeep.titles[t.ID] = t
+		a.Totals.add(t.Missing)
+		if t.Missing.total() > 0 {
+			a.List = append(a.List, t.UpkeepTitle)
+		}
+	}
+	a.Titles = len(titles)
+	a.At = time.Now().Format(time.RFC3339)
+	sort.Slice(a.List, func(i, j int) bool { return strings.ToLower(a.List[i].Title) < strings.ToLower(a.List[j].Title) })
+	s.upkeep.audit = a
+}
+
+var imageExts = []string{".jpg", ".jpeg", ".png", ".webp"}
+
+func anyImage(dir string, bases ...string) bool {
+	for _, b := range bases {
+		for _, e := range imageExts {
+			if _, err := os.Stat(filepath.Join(dir, b+e)); err == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+// nfoActors reads the cast of an NFO's first document.
+func nfoActors(path string) []actorRef {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	dec := xml.NewDecoder(f)
+	var out []actorRef
+	depth := 0
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return out
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			depth++
+			if depth == 2 && t.Name.Local == "actor" {
+				var a struct {
+					Name  string `xml:"name"`
+					Thumb string `xml:"thumb"`
+				}
+				if dec.DecodeElement(&a, &t) == nil {
+					out = append(out, actorRef{strings.TrimSpace(a.Name), strings.TrimSpace(a.Thumb)})
+				}
+				depth--
+			}
+		case xml.EndElement:
+			depth--
+			if depth == 0 {
+				return out
+			}
+		}
+	}
+}
+
+func missingActors(path, dir string) []actorRef {
+	var out []actorRef
+	seen := map[string]bool{}
+	actorDir := filepath.Join(dir, ".actors")
+	for _, a := range nfoActors(path) {
+		key := strings.ToLower(a.name)
+		if a.name == "" || a.thumb == "" || seen[key] || actorImageURL(a.thumb) == "" {
+			continue
+		}
+		seen[key] = true
+		if media.ActorImageFile(a.name) != "" && media.FindActorThumb(a.name, actorDir) == "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// actorImageURL accepts the image hosts NFOs really point at, and asks TMDb
+// for the size the library uses.
+func actorImageURL(thumb string) string {
+	u, err := url.Parse(thumb)
+	if err != nil {
+		return ""
+	}
+	switch u.Hostname() {
+	case "image.tmdb.org":
+		parts := strings.Split(strings.TrimPrefix(u.Path, "/t/p/"), "/")
+		if len(parts) != 2 || parts[1] == "" {
+			return ""
+		}
+		return actorImageSize + "/" + parts[1]
+	case "artworks.thetvdb.com", "m.media-amazon.com":
+		u.Scheme = "https"
+		return u.String()
+	}
+	return ""
+}
+
+var reFolderYear = regexp.MustCompile(`\((\d{4})\)$`)
+
+func (s *Service) upkeepScan(ctx context.Context) ([]*upkeepTitle, error) {
+	items, err := s.items(ctx)
+	if err != nil {
+		return nil, err
+	}
+	libs := map[string]config.Library{}
+	for _, l := range s.libs {
+		libs[l.ID] = l
+	}
+	var out []*upkeepTitle
+	shows := map[string]*upkeepTitle{}
+	for _, it := range items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		lib, ok := libs[it.LibraryID]
+		if !ok {
+			continue
+		}
+		switch it.Kind {
+		case "movie":
+			t := &upkeepTitle{lib: lib, item: it, dir: filepath.Dir(it.Path)}
+			t.ID, t.Kind, t.Title, t.Year = "m:"+strconv.FormatInt(it.ID, 10), "movie", it.Title, it.Year
+			t.tmdb, _ = strconv.Atoi(it.TMDbID)
+			t.imdb = it.IMDbID
+			t.nfo = strings.TrimSuffix(it.Path, filepath.Ext(it.Path)) + ".nfo"
+			if !fileExists(t.nfo) {
+				t.nfo = filepath.Join(t.dir, "movie.nfo")
+			}
+			stemName := stem(it.Path)
+			if !anyImage(t.dir, "poster", "folder", "cover", stemName+"-poster", stemName) {
+				t.Missing.Poster = 1
+			}
+			if !anyImage(t.dir, "fanart", "backdrop", stemName+"-fanart") {
+				t.Missing.Fanart = 1
+			}
+			if media.ClearLogoArtworkPath("", it) == "" {
+				t.Missing.Logo = 1
+			}
+			t.actors = missingActors(t.nfo, t.dir)
+			t.Missing.Actors = len(t.actors)
+			out = append(out, t)
+		case "episode":
+			rel, err := filepath.Rel(lib.Path, it.Path)
+			if err != nil || strings.HasPrefix(rel, "..") {
+				continue
+			}
+			parts := strings.Split(filepath.ToSlash(rel), "/")
+			if len(parts) < 2 {
+				continue
+			}
+			dir := filepath.Join(lib.Path, parts[0])
+			t := shows[dir]
+			if t == nil {
+				t = &upkeepTitle{lib: lib, item: it, dir: dir, nfo: filepath.Join(dir, "tvshow.nfo"), seasonOf: map[int]string{}}
+				t.ID, t.Kind, t.Title = "s:"+dir, "tv", it.ShowTitle
+				if m := reFolderYear.FindStringSubmatch(parts[0]); m != nil {
+					t.Year, _ = strconv.Atoi(m[1])
+				}
+				imdb, tmdb, tvdb := media.ReadNFOExternalIDs(t.nfo)
+				t.imdb = imdb
+				t.tmdb, _ = strconv.Atoi(tmdb)
+				t.tvdb, _ = strconv.Atoi(tvdb)
+				if !anyImage(dir, "poster", "folder", "cover") {
+					t.Missing.Poster = 1
+				}
+				if !anyImage(dir, "fanart", "backdrop") {
+					t.Missing.Fanart = 1
+				}
+				if !anyImage(dir, "clearlogoart", "clearlogo", "logo", "clearart") {
+					t.Missing.Logo = 1
+				}
+				if !fileExists(filepath.Join(dir, "theme.mp3")) {
+					t.Missing.Theme = 1
+				}
+				t.actors = missingActors(t.nfo, dir)
+				t.Missing.Actors = len(t.actors)
+				shows[dir] = t
+				out = append(out, t)
+			}
+			ep := episodeRef{it.SeasonNumber, it.EpisodeNumber, it.Path}
+			t.episodes = append(t.episodes, ep)
+			seasonDir := filepath.Dir(it.Path)
+			if seasonDir != dir {
+				if _, ok := t.seasonOf[it.SeasonNumber]; !ok {
+					t.seasonOf[it.SeasonNumber] = seasonDir
+					art := hasSeasonArt(dir, seasonDir, it.SeasonNumber)
+					if !art {
+						t.seasons = append(t.seasons, it.SeasonNumber)
+						t.Missing.Seasons++
+					}
+				}
+			}
+			if !anyImage(seasonDir, stem(it.Path)+"-thumb", stem(it.Path)) {
+				t.stills = append(t.stills, ep)
+				t.Missing.Stills++
+			}
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) startTask(kind string, dry bool) (context.Context, error) {
+	s.upkeep.mu.Lock()
+	defer s.upkeep.mu.Unlock()
+	if s.upkeep.audit.Auditing || (s.upkeep.task != nil && s.upkeep.task.Running) {
+		return nil, ErrUpkeepBusy
+	}
+	if s.tmdb == nil {
+		return nil, fmt.Errorf("TMDb is not configured")
+	}
+	ctx, cancel := context.WithCancel(s.baseCtx)
+	s.upkeep.cancel = cancel
+	s.upkeep.task = &UpkeepTask{Kind: kind, Running: true, Dry: dry, Stage: "Starting"}
+	return ctx, nil
+}
+
+func (s *Service) endTask(ctx context.Context, err error) {
+	s.upkeep.mu.Lock()
+	if t := s.upkeep.task; t != nil {
+		t.Running, t.Stage, t.Current = false, "", ""
+		t.Cancelled = errors.Is(ctx.Err(), context.Canceled)
+		if err != nil && !t.Cancelled {
+			t.Error = err.Error()
+		}
+	}
+	cancel := s.upkeep.cancel
+	s.upkeep.cancel = nil
+	s.upkeep.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// CancelUpkeep stops the running action. What is done stays done.
+func (s *Service) CancelUpkeep() {
+	s.upkeep.mu.Lock()
+	defer s.upkeep.mu.Unlock()
+	if s.upkeep.cancel != nil {
+		s.upkeep.cancel()
+	}
+}
+
+// StartFill downloads what the given titles lack; no ids means all of them.
+func (s *Service) StartFill(ids []string) error {
+	s.upkeep.mu.Lock()
+	var todo []*upkeepTitle
+	if len(ids) == 0 {
+		for _, t := range s.upkeep.titles {
+			if t.Missing.total() > 0 {
+				todo = append(todo, t)
+			}
+		}
+	} else {
+		for _, id := range ids {
+			if t := s.upkeep.titles[id]; t != nil && t.Missing.total() > 0 {
+				todo = append(todo, t)
+			}
+		}
+	}
+	s.upkeep.mu.Unlock()
+	if len(todo) == 0 {
+		return fmt.Errorf("nothing to fill in")
+	}
+	sort.Slice(todo, func(i, j int) bool { return strings.ToLower(todo[i].Title) < strings.ToLower(todo[j].Title) })
+	ctx, err := s.startTask(TaskExtras, false)
+	if err != nil {
+		return err
+	}
+	s.bump(func(t *UpkeepTask) { t.Total, t.Stage = len(todo), "Downloading" })
+	go s.runFill(ctx, todo)
+	return nil
+}
+
+func (s *Service) runFill(ctx context.Context, todo []*upkeepTitle) {
+	queue := make(chan *upkeepTitle)
+	changed := map[string]map[string]bool{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for w := 0; w < 3; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for t := range queue {
+				s.bump(func(k *UpkeepTask) { k.Current = t.Title })
+				added, err := s.fillTitle(ctx, t, w)
+				expected := t.Missing.total()
+				s.bump(func(k *UpkeepTask) {
+					k.Done++
+					k.Added += added
+					if err != nil && ctx.Err() == nil {
+						k.Failed += expected - added
+					} else if ctx.Err() == nil {
+						k.Unavailable += expected - added
+					}
+				})
+				if err != nil && ctx.Err() == nil {
+					s.log.Warn("library upkeep: could not fill in", "title", t.Title, "error", err)
+				}
+				if added > 0 {
+					mu.Lock()
+					if changed[t.lib.ID] == nil {
+						changed[t.lib.ID] = map[string]bool{}
+					}
+					changed[t.lib.ID][t.dir] = true
+					mu.Unlock()
+				}
+			}
+		}(w)
+	}
+send:
+	for _, t := range todo {
+		select {
+		case queue <- t:
+		case <-ctx.Done():
+			break send
+		}
+	}
+	close(queue)
+	wg.Wait()
+	s.removeFillStaging()
+	s.rescan(changed)
+	s.endTask(ctx, nil)
+	_ = s.StartAudit()
+}
+
+func (s *Service) rescan(changed map[string]map[string]bool) {
+	if s.scanPaths == nil {
+		return
+	}
+	for _, l := range s.libs {
+		var paths []string
+		for p := range changed[l.ID] {
+			paths = append(paths, p)
+		}
+		if len(paths) > 0 {
+			sort.Strings(paths)
+			s.scanPaths(l, paths)
+		}
+	}
+}
+
+func (s *Service) removeFillStaging() {
+	for _, root := range s.stagingRoots() {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), "job-fill-") {
+				_ = os.RemoveAll(filepath.Join(root, e.Name()))
+			}
+		}
+	}
+}
+
+// resolveTMDb finds the id of a title whose NFO only has IMDb or TVDB ids.
+func (s *Service) resolveTMDb(ctx context.Context, t *upkeepTitle) int {
+	if t.tmdb > 0 {
+		return t.tmdb
+	}
+	source, external := "imdb_id", t.imdb
+	if t.Kind == "tv" && t.tvdb > 0 {
+		source, external = "tvdb_id", strconv.Itoa(t.tvdb)
+	}
+	if external == "" {
+		return 0
+	}
+	var res struct {
+		Movies []struct {
+			ID int `json:"id"`
+		} `json:"movie_results"`
+		Shows []struct {
+			ID int `json:"id"`
+		} `json:"tv_results"`
+	}
+	key := fmt.Sprintf("find:%s:%s", source, external)
+	if err := s.cached(ctx, key, &res, func() (any, error) {
+		var r struct {
+			Movies []struct {
+				ID int `json:"id"`
+			} `json:"movie_results"`
+			Shows []struct {
+				ID int `json:"id"`
+			} `json:"tv_results"`
+		}
+		err := s.tmdb.Get(ctx, "/3/find/"+external, url.Values{"external_source": {source}}, &r)
+		return r, err
+	}); err != nil {
+		return 0
+	}
+	if t.Kind == "movie" && len(res.Movies) > 0 {
+		return res.Movies[0].ID
+	}
+	if t.Kind == "tv" && len(res.Shows) > 0 {
+		return res.Shows[0].ID
+	}
+	return 0
+}
+
+// fillTitle prepares the missing files in staging, then links them into the
+// title's folder. A hard link can't replace anything, and a file only ever
+// appears complete.
+func (s *Service) fillTitle(ctx context.Context, t *upkeepTitle, worker int) (int, error) {
+	root := filepath.Join(filepath.Dir(filepath.Clean(t.lib.Path)), stagingName)
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return 0, err
+	}
+	if same, err := sameDevice(root, t.lib.Path); err != nil || !same {
+		return 0, fmt.Errorf("staging folder is not on the library's filesystem")
+	}
+	dir := filepath.Join(root, fmt.Sprintf("job-fill-%d", worker))
+	_ = os.RemoveAll(dir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return 0, err
+	}
+	defer os.RemoveAll(dir)
+	var ignored []string
+	m := t.Missing
+	if m.Actors > 0 {
+		s.stageActors(ctx, dir, t.actors)
+	}
+	if m.Poster+m.Fanart+m.Logo+m.Theme+m.Seasons+m.Stills > 0 {
+		id := s.resolveTMDb(ctx, t)
+		if id > 0 {
+			var err error
+			if t.Kind == "movie" {
+				err = s.stageMovieArt(ctx, dir, id, m, &ignored)
+			} else {
+				err = s.stageShowArt(ctx, dir, id, t, &ignored)
+			}
+			if err != nil && ctx.Err() == nil {
+				s.log.Warn("library upkeep: metadata failed", "title", t.Title, "error", err)
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return linkInto(dir, t.dir)
+	}
+	return linkInto(dir, t.dir)
+}
+
+func (s *Service) stageActors(ctx context.Context, dir string, actors []actorRef) {
+	target := filepath.Join(dir, ".actors")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		return
+	}
+	var wg sync.WaitGroup
+	limit := make(chan struct{}, 4)
+	for _, a := range actors {
+		wg.Add(1)
+		limit <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-limit }()
+			link := actorImageURL(a.thumb)
+			data, err := s.fetchImage(ctx, link)
+			if err != nil {
+				return
+			}
+			name := media.ActorImageFile(a.name)
+			if strings.HasPrefix(string(data), "\x89PNG") {
+				name = strings.TrimSuffix(name, ".jpg") + ".png"
+			}
+			_ = writeNew(filepath.Join(target, name), data)
+		}()
+	}
+	wg.Wait()
+}
+
+func (s *Service) stageMovieArt(ctx context.Context, dir string, id int, m MissingCounts, warnings *[]string) error {
+	if m.Poster+m.Fanart+m.Logo == 0 {
+		return nil
+	}
+	full, err := s.movieFull(ctx, id)
+	if err != nil {
+		return err
+	}
+	images, err := s.images(ctx, "movie", id, full.OriginalLang)
+	if err != nil {
+		return err
+	}
+	if p := pickImage(images.Posters, "en", "de", "", full.OriginalLang); m.Poster > 0 && p != "" {
+		s.saveArtwork(ctx, dir, "poster.jpg", p, warnings)
+	}
+	if p := pickImage(images.Backdrops, "", "en", "de", full.OriginalLang); m.Fanart > 0 && p != "" {
+		s.saveArtwork(ctx, dir, "fanart.jpg", p, warnings)
+	}
+	if m.Logo > 0 && !s.saveFanartLogo(ctx, dir, "movies", id, full.OriginalLang, warnings) {
+		s.saveLogo(ctx, dir, images.Logos, full.OriginalLang, warnings)
+	}
+	return nil
+}
+
+func (s *Service) stageShowArt(ctx context.Context, dir string, id int, t *upkeepTitle, warnings *[]string) error {
+	m := t.Missing
+	full, err := s.showFull(ctx, id)
+	if err != nil {
+		return err
+	}
+	tvdb := t.tvdb
+	if tvdb == 0 {
+		tvdb = full.External.TVDb
+	}
+	if m.Poster+m.Fanart+m.Logo > 0 {
+		images, err := s.images(ctx, "tv", id, full.OriginalLang)
+		if err != nil {
+			return err
+		}
+		if p := pickImage(images.Posters, "en", "de", "", full.OriginalLang); m.Poster > 0 && p != "" {
+			s.saveArtwork(ctx, dir, "poster.jpg", p, warnings)
+		}
+		if p := pickImage(images.Backdrops, "", "en", "de", full.OriginalLang); m.Fanart > 0 && p != "" {
+			s.saveArtwork(ctx, dir, "fanart.jpg", p, warnings)
+		}
+		if m.Logo > 0 && !s.saveFanartLogo(ctx, dir, "tv", tvdb, full.OriginalLang, warnings) {
+			s.saveLogo(ctx, dir, images.Logos, full.OriginalLang, warnings)
+		}
+	}
+	if m.Theme > 0 {
+		s.saveTheme(ctx, dir, tvdb, warnings)
+	}
+	for _, n := range t.seasons {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		path := s.seasonPoster(ctx, id, n, full.OriginalLang)
+		if path == "" {
+			continue
+		}
+		rel, err := filepath.Rel(t.dir, t.seasonOf[n])
+		if err != nil {
+			continue
+		}
+		target := filepath.Join(dir, rel)
+		if n == 0 {
+			target = dir
+		}
+		if os.MkdirAll(target, 0o755) == nil {
+			s.saveArtwork(ctx, target, seasonPosterName(n), path, warnings)
+		}
+	}
+	seasons := map[int]map[int]tmdbEpisode{}
+	for _, ep := range t.stills {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if _, ok := seasons[ep.season]; !ok {
+			list, err := s.seasonFull(ctx, id, ep.season)
+			if err != nil {
+				list = map[int]tmdbEpisode{}
+			}
+			seasons[ep.season] = list
+		}
+		still := seasons[ep.season][ep.episode].Still
+		if still == "" {
+			continue
+		}
+		rel, err := filepath.Rel(t.dir, filepath.Dir(ep.video))
+		if err != nil {
+			continue
+		}
+		target := filepath.Join(dir, rel)
+		if os.MkdirAll(target, 0o755) == nil {
+			s.saveArtwork(ctx, target, stem(ep.video)+".jpg", still, warnings)
+		}
+	}
+	return nil
+}
+
+// linkInto adds every staged file to the title's folder. An existing file wins.
+func linkInto(staged, target string) (int, error) {
+	added := 0
+	err := filepath.WalkDir(staged, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, err := filepath.Rel(staged, p)
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(target, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		if err := os.Link(p, dst); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return nil
+			}
+			return err
+		}
+		added++
+		return nil
+	})
+	return added, err
+}

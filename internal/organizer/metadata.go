@@ -1,0 +1,473 @@
+package organizer
+
+import (
+	"bytes"
+	"context"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const tmdbImageBase = "https://image.tmdb.org/t/p/"
+
+type tmdbName struct {
+	Name string `json:"name"`
+}
+
+type tmdbCredits struct {
+	Cast []struct {
+		Name      string `json:"name"`
+		Character string `json:"character"`
+		Profile   string `json:"profile_path"`
+		Order     int    `json:"order"`
+	} `json:"cast"`
+	Crew []struct {
+		Name string `json:"name"`
+		Job  string `json:"job"`
+	} `json:"crew"`
+}
+
+type tmdbExternal struct {
+	IMDb string `json:"imdb_id"`
+	TVDb int    `json:"tvdb_id"`
+}
+
+type tmdbMovie struct {
+	ID            int          `json:"id"`
+	Title         string       `json:"title"`
+	OriginalTitle string       `json:"original_title"`
+	Overview      string       `json:"overview"`
+	Tagline       string       `json:"tagline"`
+	ReleaseDate   string       `json:"release_date"`
+	Runtime       int          `json:"runtime"`
+	VoteAverage   float64      `json:"vote_average"`
+	VoteCount     int          `json:"vote_count"`
+	IMDb          string       `json:"imdb_id"`
+	Genres        []tmdbName   `json:"genres"`
+	Companies     []tmdbName   `json:"production_companies"`
+	Countries     []tmdbName   `json:"production_countries"`
+	Credits       tmdbCredits  `json:"credits"`
+	External      tmdbExternal `json:"external_ids"`
+	ReleaseDates  struct {
+		Results []struct {
+			Country string `json:"iso_3166_1"`
+			Dates   []struct {
+				Certification string `json:"certification"`
+			} `json:"release_dates"`
+		} `json:"results"`
+	} `json:"release_dates"`
+}
+
+type tmdbShow struct {
+	ID            int          `json:"id"`
+	Name          string       `json:"name"`
+	OriginalName  string       `json:"original_name"`
+	Overview      string       `json:"overview"`
+	Tagline       string       `json:"tagline"`
+	FirstAir      string       `json:"first_air_date"`
+	Status        string       `json:"status"`
+	RunTimes      []int        `json:"episode_run_time"`
+	VoteAverage   float64      `json:"vote_average"`
+	VoteCount     int          `json:"vote_count"`
+	Genres        []tmdbName   `json:"genres"`
+	Networks      []tmdbName   `json:"networks"`
+	Countries     []tmdbName   `json:"production_countries"`
+	Credits       tmdbCredits  `json:"credits"`
+	External      tmdbExternal `json:"external_ids"`
+	ContentRating struct {
+		Results []struct {
+			Country string `json:"iso_3166_1"`
+			Rating  string `json:"rating"`
+		} `json:"results"`
+	} `json:"content_ratings"`
+}
+
+type tmdbEpisode struct {
+	ID          int     `json:"id"`
+	Number      int     `json:"episode_number"`
+	Season      int     `json:"season_number"`
+	Name        string  `json:"name"`
+	Overview    string  `json:"overview"`
+	AirDate     string  `json:"air_date"`
+	Runtime     int     `json:"runtime"`
+	VoteAverage float64 `json:"vote_average"`
+	VoteCount   int     `json:"vote_count"`
+	Still       string  `json:"still_path"`
+	Crew        []struct {
+		Name string `json:"name"`
+		Job  string `json:"job"`
+	} `json:"crew"`
+}
+
+type tmdbImage struct {
+	Path     string  `json:"file_path"`
+	Language string  `json:"iso_639_1"`
+	Vote     float64 `json:"vote_average"`
+	Votes    int     `json:"vote_count"`
+	Width    int     `json:"width"`
+}
+
+type tmdbImages struct {
+	Posters   []tmdbImage `json:"posters"`
+	Backdrops []tmdbImage `json:"backdrops"`
+}
+
+func (s *Service) movieFull(ctx context.Context, id int) (tmdbMovie, error) {
+	var out tmdbMovie
+	err := s.cached(ctx, fmt.Sprintf("full:movie:%d", id), &out, func() (any, error) {
+		var m tmdbMovie
+		err := s.tmdb.Get(ctx, fmt.Sprintf("/3/movie/%d", id), url.Values{"language": {"de-DE"}, "append_to_response": {"credits,release_dates,external_ids"}}, &m)
+		return m, err
+	})
+	return out, err
+}
+
+func (s *Service) showFull(ctx context.Context, id int) (tmdbShow, error) {
+	var out tmdbShow
+	err := s.cached(ctx, fmt.Sprintf("full:tv:%d", id), &out, func() (any, error) {
+		var m tmdbShow
+		err := s.tmdb.Get(ctx, fmt.Sprintf("/3/tv/%d", id), url.Values{"language": {"de-DE"}, "append_to_response": {"credits,content_ratings,external_ids"}}, &m)
+		return m, err
+	})
+	return out, err
+}
+
+func (s *Service) seasonFull(ctx context.Context, showID, season int) (map[int]tmdbEpisode, error) {
+	out := map[int]tmdbEpisode{}
+	err := s.cached(ctx, fmt.Sprintf("full:season:%d:%d", showID, season), &out, func() (any, error) {
+		var res struct {
+			Episodes []tmdbEpisode `json:"episodes"`
+		}
+		if err := s.tmdb.Get(ctx, fmt.Sprintf("/3/tv/%d/season/%d", showID, season), url.Values{"language": {"de-DE"}}, &res); err != nil {
+			return nil, err
+		}
+		m := make(map[int]tmdbEpisode, len(res.Episodes))
+		for _, e := range res.Episodes {
+			m[e.Number] = e
+		}
+		return m, nil
+	})
+	return out, err
+}
+
+func (s *Service) episodeExternal(ctx context.Context, showID, season, episode int) tmdbExternal {
+	var out tmdbExternal
+	_ = s.cached(ctx, fmt.Sprintf("external:%d:%d:%d", showID, season, episode), &out, func() (any, error) {
+		var e tmdbExternal
+		err := s.tmdb.Get(ctx, fmt.Sprintf("/3/tv/%d/season/%d/episode/%d/external_ids", showID, season, episode), nil, &e)
+		return e, err
+	})
+	return out
+}
+
+func (s *Service) images(ctx context.Context, kind string, id int) (tmdbImages, error) {
+	var out tmdbImages
+	err := s.cached(ctx, fmt.Sprintf("images:%s:%d", kind, id), &out, func() (any, error) {
+		var m tmdbImages
+		err := s.tmdb.Get(ctx, fmt.Sprintf("/3/%s/%d/images", kind, id), url.Values{"include_image_language": {"en,de,null"}}, &m)
+		return m, err
+	})
+	return out, err
+}
+
+// pickImage applies the library's preference order for languages, then votes.
+func pickImage(list []tmdbImage, languages ...string) string {
+	rank := func(lang string) int {
+		for i, l := range languages {
+			if l == lang {
+				return i
+			}
+		}
+		return len(languages)
+	}
+	sorted := append([]tmdbImage{}, list...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		a, b := sorted[i], sorted[j]
+		if ra, rb := rank(a.Language), rank(b.Language); ra != rb {
+			return ra < rb
+		}
+		if a.Vote != b.Vote {
+			return a.Vote > b.Vote
+		}
+		return a.Votes > b.Votes
+	})
+	if len(sorted) == 0 {
+		return ""
+	}
+	return sorted[0].Path
+}
+
+// downloadImage fetches artwork and refuses anything that is not an image.
+func downloadImage(ctx context.Context, path string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tmdbImageBase+"original"+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("image: HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 40<<20))
+	if err != nil {
+		return nil, err
+	}
+	if !isImage(data) {
+		return nil, fmt.Errorf("image: not a JPEG or PNG")
+	}
+	return data, nil
+}
+
+func isImage(b []byte) bool {
+	return bytes.HasPrefix(b, []byte{0xFF, 0xD8, 0xFF}) || bytes.HasPrefix(b, []byte("\x89PNG\r\n\x1a\n"))
+}
+
+// ---- NFO ---------------------------------------------------------------------
+
+type nfoUniqueID struct {
+	Type    string `xml:"type,attr"`
+	Default bool   `xml:"default,attr"`
+	Value   string `xml:",chardata"`
+}
+
+type nfoRatingValue struct {
+	Default bool    `xml:"default,attr"`
+	Max     int     `xml:"max,attr"`
+	Name    string  `xml:"name,attr"`
+	Value   float64 `xml:"value"`
+	Votes   int     `xml:"votes"`
+}
+
+type nfoPerson struct {
+	Name  string `xml:"name"`
+	Role  string `xml:"role,omitempty"`
+	Thumb string `xml:"thumb,omitempty"`
+	Order int    `xml:"order"`
+}
+
+type nfoCommon struct {
+	Title         string           `xml:"title"`
+	OriginalTitle string           `xml:"originaltitle"`
+	ShowTitle     string           `xml:"showtitle,omitempty"`
+	Season        *int             `xml:"season,omitempty"`
+	Episode       *int             `xml:"episode,omitempty"`
+	Year          int              `xml:"year,omitempty"`
+	Ratings       []nfoRatingValue `xml:"ratings>rating,omitempty"`
+	UserRating    int              `xml:"userrating"`
+	Plot          string           `xml:"plot"`
+	Outline       string           `xml:"outline,omitempty"`
+	Tagline       string           `xml:"tagline,omitempty"`
+	Runtime       int              `xml:"runtime,omitempty"`
+	MPAA          string           `xml:"mpaa,omitempty"`
+	Certification string           `xml:"certification,omitempty"`
+	ID            string           `xml:"id,omitempty"`
+	UniqueIDs     []nfoUniqueID    `xml:"uniqueid"`
+	Premiered     string           `xml:"premiered,omitempty"`
+	Aired         string           `xml:"aired,omitempty"`
+	Status        string           `xml:"status,omitempty"`
+	Genres        []string         `xml:"genre"`
+	Studios       []string         `xml:"studio"`
+	Countries     []string         `xml:"country"`
+	Credits       []string         `xml:"credits"`
+	Directors     []string         `xml:"director"`
+	Actors        []nfoPerson      `xml:"actor"`
+	DateAdded     string           `xml:"dateadded,omitempty"`
+	OriginalFile  string           `xml:"original_filename,omitempty"`
+}
+
+type nfoMovie struct {
+	XMLName xml.Name `xml:"movie"`
+	nfoCommon
+}
+
+type nfoShow struct {
+	XMLName xml.Name `xml:"tvshow"`
+	nfoCommon
+}
+
+type nfoEpisode struct {
+	XMLName xml.Name `xml:"episodedetails"`
+	nfoCommon
+}
+
+func renderNFO(docs ...any) ([]byte, error) {
+	var b bytes.Buffer
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` + "\n")
+	b.WriteString("<!--created by Cinnamon-->\n")
+	for _, doc := range docs {
+		data, err := xml.MarshalIndent(doc, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		b.Write(data)
+		b.WriteByte('\n')
+	}
+	return b.Bytes(), nil
+}
+
+func names(list []tmdbName) []string {
+	out := make([]string, 0, len(list))
+	for _, n := range list {
+		if n.Name != "" {
+			out = append(out, n.Name)
+		}
+	}
+	return out
+}
+
+func people(c tmdbCredits) (actors []nfoPerson, directors, writers []string) {
+	for i, a := range c.Cast {
+		if i >= 40 {
+			break
+		}
+		p := nfoPerson{Name: a.Name, Role: a.Character, Order: i}
+		if a.Profile != "" {
+			p.Thumb = tmdbImageBase + "h632" + a.Profile
+		}
+		actors = append(actors, p)
+	}
+	directors, writers = crewNames(c.Crew)
+	return actors, directors, writers
+}
+
+func crewNames[T ~[]struct {
+	Name string `json:"name"`
+	Job  string `json:"job"`
+}](crew T) (directors, writers []string) {
+	seen := map[string]bool{}
+	for _, m := range crew {
+		key := m.Job + "\x00" + m.Name
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		switch m.Job {
+		case "Director":
+			directors = append(directors, m.Name)
+		case "Writer", "Screenplay", "Teleplay", "Story":
+			if !contains(writers, m.Name) {
+				writers = append(writers, m.Name)
+			}
+		}
+	}
+	return directors, writers
+}
+
+func contains(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func yearOf(date string) int {
+	if len(date) < 4 {
+		return 0
+	}
+	y, _ := strconv.Atoi(date[:4])
+	return y
+}
+
+func tmdbRating(value float64, votes int) []nfoRatingValue {
+	if votes == 0 {
+		return nil
+	}
+	return []nfoRatingValue{{Default: true, Max: 10, Name: "themoviedb", Value: value, Votes: votes}}
+}
+
+func movieNFO(m tmdbMovie, originalFile string) ([]byte, error) {
+	cert := ""
+	for _, r := range m.ReleaseDates.Results {
+		if r.Country != "DE" {
+			continue
+		}
+		for _, d := range r.Dates {
+			if c := strings.TrimSpace(d.Certification); c != "" {
+				cert = c
+				break
+			}
+		}
+	}
+	imdb := m.IMDb
+	if imdb == "" {
+		imdb = m.External.IMDb
+	}
+	ids := []nfoUniqueID{{Type: "tmdb", Default: imdb == "", Value: strconv.Itoa(m.ID)}}
+	id := strconv.Itoa(m.ID)
+	if imdb != "" {
+		ids = append([]nfoUniqueID{{Type: "imdb", Default: true, Value: imdb}}, ids...)
+		id = imdb
+	}
+	actors, directors, writers := people(m.Credits)
+	return renderNFO(nfoMovie{nfoCommon: nfoCommon{
+		Title: m.Title, OriginalTitle: m.OriginalTitle, Year: yearOf(m.ReleaseDate), Ratings: tmdbRating(m.VoteAverage, m.VoteCount),
+		Plot: m.Overview, Outline: m.Overview, Tagline: m.Tagline, Runtime: m.Runtime, MPAA: cert, Certification: cert,
+		ID: id, UniqueIDs: ids, Premiered: m.ReleaseDate, Genres: names(m.Genres), Studios: names(m.Companies), Countries: names(m.Countries),
+		Credits: writers, Directors: directors, Actors: actors, DateAdded: time.Now().Format("2006-01-02 15:04:05"), OriginalFile: originalFile,
+	}})
+}
+
+func showNFO(m tmdbShow) ([]byte, error) {
+	cert := ""
+	for _, r := range m.ContentRating.Results {
+		if r.Country == "DE" {
+			cert = r.Rating
+		}
+	}
+	ids := []nfoUniqueID{{Type: "tmdb", Default: true, Value: strconv.Itoa(m.ID)}}
+	if m.External.TVDb > 0 {
+		ids = append(ids, nfoUniqueID{Type: "tvdb", Value: strconv.Itoa(m.External.TVDb)})
+	}
+	if m.External.IMDb != "" {
+		ids = append(ids, nfoUniqueID{Type: "imdb", Value: m.External.IMDb})
+	}
+	runtime := 0
+	if len(m.RunTimes) > 0 {
+		runtime = m.RunTimes[0]
+	}
+	actors, _, _ := people(m.Credits)
+	return renderNFO(nfoShow{nfoCommon: nfoCommon{
+		Title: m.Name, OriginalTitle: m.OriginalName, ShowTitle: m.Name, Year: yearOf(m.FirstAir), Ratings: tmdbRating(m.VoteAverage, m.VoteCount),
+		Plot: m.Overview, Outline: m.Overview, Tagline: m.Tagline, Runtime: runtime, MPAA: cert, Certification: cert, ID: strconv.Itoa(m.ID),
+		UniqueIDs: ids, Premiered: m.FirstAir, Status: m.Status, Genres: names(m.Genres), Studios: names(m.Networks), Countries: names(m.Countries),
+		Actors: actors, DateAdded: time.Now().Format("2006-01-02 15:04:05"),
+	}})
+}
+
+// episodeDoc is one <episodedetails>; a file with several episodes has several.
+func episodeDoc(show string, e tmdbEpisode, season, number int, ext tmdbExternal, originalFile string) nfoEpisode {
+	s, n := season, number
+	var ids []nfoUniqueID
+	if e.ID > 0 {
+		ids = append(ids, nfoUniqueID{Type: "tmdb", Default: ext.TVDb == 0, Value: strconv.Itoa(e.ID)})
+	}
+	id := ""
+	if ext.TVDb > 0 {
+		id = strconv.Itoa(ext.TVDb)
+		ids = append(ids, nfoUniqueID{Type: "tvdb", Default: true, Value: id})
+	} else if e.ID > 0 {
+		id = strconv.Itoa(e.ID)
+	}
+	if ext.IMDb != "" {
+		ids = append(ids, nfoUniqueID{Type: "imdb", Value: ext.IMDb})
+	}
+	directors, writers := crewNames(e.Crew)
+	return nfoEpisode{nfoCommon: nfoCommon{
+		Title: e.Name, ShowTitle: show, Season: &s, Episode: &n, Ratings: tmdbRating(e.VoteAverage, e.VoteCount), Plot: e.Overview,
+		Runtime: e.Runtime, ID: id, UniqueIDs: ids, Premiered: e.AirDate, Aired: e.AirDate, Credits: writers, Directors: directors,
+		DateAdded: time.Now().Format("2006-01-02 15:04:05"), OriginalFile: originalFile,
+	}}
+}

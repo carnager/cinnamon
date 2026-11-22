@@ -1,0 +1,565 @@
+package organizer
+
+import (
+	"archive/zip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"popcorn/internal/config"
+	"popcorn/internal/database"
+	"popcorn/internal/media"
+)
+
+// fakeTMDb answers just enough for one movie (id 10) and one show (id 20).
+type fakeTMDb struct{}
+
+func (fakeTMDb) Get(_ context.Context, path string, values url.Values, dest any) error {
+	var body string
+	switch {
+	case path == "/3/search/movie":
+		body = `{"results":[{"id":10,"title":"Auslöschung","original_title":"Annihilation","release_date":"2018-02-22","poster_path":"/p.jpg"}]}`
+	case path == "/3/search/tv":
+		body = `{"results":[{"id":20,"name":"Stilles Wasser","original_name":"Still Water","first_air_date":"2022-01-01","poster_path":"/p.jpg"}]}`
+	case path == "/3/movie/10":
+		body = `{"id":10,"title":"Auslöschung","original_title":"Annihilation","overview":"Plot","tagline":"Tag","release_date":"2018-02-22","runtime":115,"vote_average":6.9,"vote_count":100,"imdb_id":"tt2798920","genres":[{"name":"Science Fiction"}],"credits":{"cast":[{"name":"Natalie Portman","character":"Lena","profile_path":"/a.jpg"}],"crew":[{"name":"Alex Garland","job":"Director"}]},"release_dates":{"results":[{"iso_3166_1":"DE","release_dates":[{"certification":"16"}]}]}}`
+	case path == "/3/tv/20":
+		body = `{"id":20,"name":"Stilles Wasser","original_name":"Still Water","overview":"Show plot","first_air_date":"2022-01-01","status":"Ended","external_ids":{"tvdb_id":777,"imdb_id":"tt777"},"content_ratings":{"results":[{"iso_3166_1":"DE","rating":"12"}]}}`
+	case path == "/3/tv/20/season/1":
+		body = `{"episodes":[{"id":201,"episode_number":1,"name":"Eins","overview":"E1"},{"id":202,"episode_number":2,"name":"Zwei: Teil","overview":"E2"}]}`
+	case strings.HasSuffix(path, "/external_ids"):
+		body = `{"tvdb_id":999,"imdb_id":"tt999"}`
+	case strings.HasSuffix(path, "/images"):
+		body = `{"posters":[{"file_path":"/de.jpg","iso_639_1":"de","vote_average":9},{"file_path":"/en.jpg","iso_639_1":"en","vote_average":5}],"backdrops":[{"file_path":"/text.jpg","iso_639_1":"en","vote_average":9},{"file_path":"/clean.jpg","iso_639_1":null,"vote_average":5}]}`
+	default:
+		return fmt.Errorf("unexpected TMDb path %s", path)
+	}
+	return json.Unmarshal([]byte(body), dest)
+}
+
+type harness struct {
+	t         *testing.T
+	s         *Service
+	ctx       context.Context
+	downloads string
+	movies    string
+	shows     string
+	mu        sync.Mutex
+	items     []media.Item
+	scanned   []string
+	images    []string
+	probeErr  error
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	oldSettle, oldRate := settleTime, copyRate
+	settleTime, copyRate = time.Millisecond, 1<<40
+	t.Cleanup(func() { settleTime, copyRate = oldSettle, oldRate })
+	base := t.TempDir()
+	h := &harness{t: t, downloads: filepath.Join(base, "dl"), movies: filepath.Join(base, "Videos", "Movies"), shows: filepath.Join(base, "Videos", "TV Shows")}
+	for _, d := range []string{h.downloads, h.movies, h.shows} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, err := database.Open(filepath.Join(base, "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	h.ctx = ctx
+	t.Cleanup(func() { cancel(); time.Sleep(30 * time.Millisecond); _ = db.Close() })
+	h.s = New(ctx, Options{
+		DB: db, Log: slog.New(slog.DiscardHandler), TMDb: fakeTMDb{},
+		Libraries: []config.Library{{ID: "movies", Name: "Movies", Type: "movies", Path: h.movies}, {ID: "tv", Name: "TV Shows", Type: "tv", Path: h.shows}},
+		Items: func(context.Context) ([]media.Item, error) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return append([]media.Item{}, h.items...), nil
+		},
+		ShowNFO: func(_ context.Context, _, show string) string {
+			if show == "Stilles Wasser" {
+				return filepath.Join(h.shows, "Stilles Wasser (2022)", "tvshow.nfo")
+			}
+			return ""
+		},
+		Lister: NewShellLister(),
+		ScanPaths: func(_ config.Library, paths []string) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.scanned = append(h.scanned, paths...)
+		},
+		Indexed: func(context.Context, []string) bool { return true },
+		Probe: func(context.Context, string) (time.Duration, error) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return time.Hour, h.probeErr
+		},
+		FetchImage: func(_ context.Context, path string) ([]byte, error) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.images = append(h.images, path)
+			return []byte("\xFF\xD8\xFFimage" + path), nil
+		},
+	})
+	if err := h.s.SetFolders(ctx, []string{h.downloads}); err != nil {
+		t.Fatal(err)
+	}
+	h.s.Start(ctx)
+	return h
+}
+
+// video writes a file with real, varying bytes over the size threshold.
+func (h *harness) video(rel string) {
+	h.t.Helper()
+	p := filepath.Join(h.downloads, rel)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		h.t.Fatal(err)
+	}
+	data := make([]byte, minVideoBytes+4096)
+	for i := 0; i < len(data); i += 512 {
+		data[i] = byte(i >> 9)
+	}
+	if err := os.WriteFile(p, append(data, rel...), 0o644); err != nil {
+		h.t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	_ = os.Chtimes(p, old, old)
+}
+
+func (h *harness) scan() {
+	h.t.Helper()
+	time.Sleep(5 * time.Millisecond)
+	h.s.Refresh(h.ctx)
+	h.wait("scan", func() bool {
+		st := h.s.State()
+		return !st.Scanning && !st.Matching && st.ScannedAt != ""
+	})
+}
+
+func (h *harness) wait(what string, ok func() bool) {
+	h.t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if ok() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	h.t.Fatalf("timed out waiting for %s", what)
+}
+
+func (h *harness) release(part string) Summary {
+	h.t.Helper()
+	for _, r := range h.s.State().Releases {
+		if strings.Contains(r.Entry, part) {
+			return r
+		}
+	}
+	h.t.Fatalf("no release %q", part)
+	return Summary{}
+}
+
+func (h *harness) job(id int64) JobView {
+	h.t.Helper()
+	var out JobView
+	h.wait("job", func() bool {
+		for _, j := range h.s.Jobs(h.ctx) {
+			if j.ID == id && !(j.Status == JobQueued || j.Status == JobRunning) {
+				out = j
+				return true
+			}
+		}
+		return false
+	})
+	return out
+}
+
+// snapshot records every file under a folder: path, size, mtime, hash.
+func snapshot(t *testing.T, root string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		info, _ := d.Info()
+		f, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		sum := sha256.New()
+		_, _ = io.Copy(sum, f)
+		rel, _ := filepath.Rel(root, p)
+		out[rel] = fmt.Sprintf("%d %d %s", info.Size(), info.ModTime().UnixNano(), hex.EncodeToString(sum.Sum(nil)))
+		return nil
+	})
+	return out
+}
+
+func sameSnapshot(t *testing.T, what string, a, b map[string]string) {
+	t.Helper()
+	if len(a) != len(b) {
+		t.Errorf("%s: %d files before, %d after", what, len(a), len(b))
+	}
+	for k, v := range a {
+		if b[k] != v {
+			t.Errorf("%s: %s changed", what, k)
+		}
+	}
+}
+
+func (h *harness) noStaging() {
+	h.t.Helper()
+	entries, _ := os.ReadDir(filepath.Join(filepath.Dir(h.movies), stagingName))
+	if len(entries) != 0 {
+		h.t.Errorf("staging not cleaned: %v", entries)
+	}
+}
+
+func TestImportMovie(t *testing.T) {
+	h := newHarness(t)
+	const rel = "Ausloeschung.2018.German.DL.1080p.BluRay.x264-RH/rh-a.mkv"
+	h.video(rel)
+	h.scan()
+	before := snapshot(t, h.downloads)
+	id, err := h.s.Import(h.ctx, h.release("Ausloeschung").ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := h.job(id)
+	if j.Status != JobDone {
+		t.Fatalf("job: %+v", j)
+	}
+	sameSnapshot(t, "downloads", before, snapshot(t, h.downloads))
+	h.noStaging()
+	dir := filepath.Join(h.movies, "Ausloeschung (2018)")
+	src, _ := os.ReadFile(filepath.Join(h.downloads, rel))
+	got, err := os.ReadFile(filepath.Join(dir, "Ausloeschung (2018).mkv"))
+	if err != nil || string(got) != string(src) {
+		t.Fatalf("published video differs (%v)", err)
+	}
+	nfo := filepath.Join(dir, "Ausloeschung (2018).nfo")
+	if imdb, tmdb, _ := media.ReadNFOExternalIDs(nfo); imdb != "tt2798920" || tmdb != "10" {
+		t.Errorf("scanner reads ids %q %q", imdb, tmdb)
+	}
+	text, _ := os.ReadFile(nfo)
+	for _, want := range []string{"<title>Auslöschung</title>", "<originaltitle>Annihilation</originaltitle>", "<mpaa>16</mpaa>", "<director>Alex Garland</director>", "<name>Natalie Portman</name>", "<original_filename>rh-a.mkv</original_filename>"} {
+		if !strings.Contains(string(text), want) {
+			t.Errorf("NFO lacks %s", want)
+		}
+	}
+	// English poster first; a backdrop without text preferred.
+	poster, _ := os.ReadFile(filepath.Join(dir, "poster.jpg"))
+	fanart, _ := os.ReadFile(filepath.Join(dir, "fanart.jpg"))
+	if !strings.HasSuffix(string(poster), "/en.jpg") || !strings.HasSuffix(string(fanart), "/clean.jpg") {
+		t.Errorf("artwork choice: %q %q", poster, fanart)
+	}
+	if len(h.scanned) != 1 || h.scanned[0] != dir {
+		t.Errorf("scanned %v", h.scanned)
+	}
+}
+
+// The inbox survives an import: the refresh after a job must not run on the
+// job's context, which ends with it.
+func TestInboxKeepsItsReleasesAfterAnImport(t *testing.T) {
+	h := newHarness(t)
+	h.video("Ausloeschung.2018.German.DL.1080p.BluRay.x264-RH/rh-a.mkv")
+	h.video("Still.Water.S01E02.German.720p.WEB.x264-X.mkv")
+	h.scan()
+	id, err := h.s.Import(h.ctx, h.release("Ausloeschung").ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.job(id)
+	time.Sleep(60 * time.Millisecond)
+	h.wait("refresh", func() bool { st := h.s.State(); return !st.Scanning && !st.Matching })
+	if n := len(h.s.State().Releases); n != 2 {
+		t.Fatalf("%d releases after an import, want 2", n)
+	}
+}
+
+func TestUnreadableFolderKeepsItsReleases(t *testing.T) {
+	h := newHarness(t)
+	h.video("Ausloeschung.2018.German.DL.1080p.BluRay.x264-RH/rh-a.mkv")
+	h.scan()
+	moved := h.downloads + ".away"
+	if err := os.Rename(h.downloads, moved); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Rename(moved, h.downloads)
+	h.s.Refresh(h.ctx)
+	h.wait("failed scan", func() bool { st := h.s.State(); return !st.Scanning && st.Error != "" })
+	if n := len(h.s.State().Releases); n != 1 {
+		t.Fatalf("%d releases after a failed scan, want 1", n)
+	}
+}
+
+func TestImportFromZipLeavesArchiveAlone(t *testing.T) {
+	h := newHarness(t)
+	dir := filepath.Join(h.downloads, "Ausloeschung.2018.German.DL.1080p.BluRay.x264-RH")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := os.Create(filepath.Join(dir, "a.zip"))
+	w := zip.NewWriter(f)
+	inner, _ := w.Create("rh-a.mkv")
+	_, _ = inner.Write([]byte(strings.Repeat("video", 4096)))
+	_ = w.Close()
+	_ = f.Close()
+	h.scan()
+	r := h.release("Ausloeschung")
+	if !r.Archived {
+		t.Fatalf("not seen as archived: %+v", r)
+	}
+	before := snapshot(t, h.downloads)
+	id, err := h.s.Import(h.ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j := h.job(id); j.Status != JobDone {
+		t.Fatalf("job: %+v", j)
+	}
+	sameSnapshot(t, "downloads", before, snapshot(t, h.downloads))
+	got, _ := os.ReadFile(filepath.Join(h.movies, "Ausloeschung (2018)", "Ausloeschung (2018).mkv"))
+	if string(got) != strings.Repeat("video", 4096) {
+		t.Errorf("extracted %d bytes", len(got))
+	}
+	h.noStaging()
+}
+
+func (h *harness) existingShow() {
+	h.t.Helper()
+	dir := filepath.Join(h.shows, "Stilles Wasser (2022)")
+	if err := os.MkdirAll(filepath.Join(dir, "Season 1"), 0o755); err != nil {
+		h.t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "tvshow.nfo"), []byte(`<tvshow><title>Stilles Wasser</title><uniqueid type="tmdb">20</uniqueid></tvshow>`), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "poster.jpg"), []byte("mine"), 0o644)
+	ep := filepath.Join(dir, "Season 1", "Stilles Wasser - S01E01 - Eins.mkv")
+	_ = os.WriteFile(ep, []byte("my episode"), 0o644)
+	h.items = []media.Item{{Kind: "episode", LibraryID: "tv", ShowTitle: "Stilles Wasser", SeasonNumber: 1, EpisodeNumber: 1, Path: ep}}
+}
+
+func TestImportEpisodeIntoExistingShowOnlyAdds(t *testing.T) {
+	h := newHarness(t)
+	h.existingShow()
+	h.video("Still.Water.S01E02.German.720p.WEB.x264-X.mkv")
+	h.scan()
+	r := h.release("S01E02")
+	if r.Status != StatusNew {
+		t.Fatalf("status %s (%s)", r.Status, r.StatusText)
+	}
+	library := snapshot(t, h.shows)
+	id, err := h.s.Import(h.ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j := h.job(id); j.Status != JobDone {
+		t.Fatalf("job: %+v", j)
+	}
+	after := snapshot(t, h.shows)
+	for k, v := range library {
+		if after[k] != v {
+			t.Errorf("existing file changed: %s", k)
+		}
+	}
+	base := filepath.Join("Stilles Wasser (2022)", "Season 1", "Stilles Wasser - S01E02 - Zwei Teil")
+	for _, ext := range []string{".mkv", ".nfo"} {
+		if _, ok := after[base+ext]; !ok {
+			t.Errorf("missing %s", base+ext)
+		}
+	}
+	if len(after) != len(library)+2 {
+		t.Errorf("%d new files, want 2", len(after)-len(library))
+	}
+	h.noStaging()
+}
+
+// Several copies of one episode are never resolved by guessing.
+func TestDuplicateEpisodesNeedADecision(t *testing.T) {
+	h := newHarness(t)
+	for _, n := range []string{"a.s01e02.mkv", "a.s01e02 (1).mkv"} {
+		h.video("Still.Water.S01E02.German.720p.WEB.x264-X/" + n)
+	}
+	h.scan()
+	r := h.release("S01E02")
+	if r.Status != StatusReview || !strings.Contains(r.StatusText, "same episode") {
+		t.Fatalf("%s: %s", r.Status, r.StatusText)
+	}
+	if _, err := h.s.Import(h.ctx, r.ID); err == nil {
+		t.Fatal("imported with duplicates")
+	}
+	d, _ := h.s.Detail(h.ctx, r.ID)
+	if err := h.s.SetChoice(h.ctx, r.ID, &Choice{Files: map[string]FileChoice{d.Plan.Files[1].Source: {Excluded: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ = h.s.Detail(h.ctx, r.ID); !d.Plan.Ready || d.Plan.New != 1 {
+		t.Fatalf("after leaving one out: %+v", d.Plan.Blockers)
+	}
+}
+
+func TestImportNeverOverwrites(t *testing.T) {
+	h := newHarness(t)
+	h.video("Ausloeschung.2018.German.DL.1080p.BluRay.x264-RH/rh-a.mkv")
+	h.scan()
+	r := h.release("Ausloeschung")
+	// The folder appears after review, e.g. from another tool.
+	dir := filepath.Join(h.movies, "Ausloeschung (2018)")
+	_ = os.MkdirAll(dir, 0o755)
+	mine := filepath.Join(dir, "Ausloeschung (2018).mkv")
+	_ = os.WriteFile(mine, []byte("precious"), 0o644)
+	if _, err := h.s.Import(h.ctx, r.ID); err == nil {
+		t.Fatal("import of an existing target was accepted")
+	}
+	// And if it appears after the job was queued, publishing refuses too.
+	staged := filepath.Join(t.TempDir(), "x")
+	_ = os.MkdirAll(staged, 0o755)
+	_ = os.WriteFile(filepath.Join(staged, "new"), []byte("new"), 0o644)
+	if err := publishDir(staged, dir); err == nil {
+		t.Error("publishDir replaced an existing folder")
+	}
+	if err := publishFiles(staged, dir, []string{"new"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishFiles(staged, dir, []string{"new"}); err == nil {
+		t.Error("publishFiles replaced an existing file")
+	}
+	if got, _ := os.ReadFile(mine); string(got) != "precious" {
+		t.Errorf("existing file changed: %q", got)
+	}
+}
+
+// A folder that gained content between claiming the name and the rename stays.
+func TestPublishDirCannotReplaceContent(t *testing.T) {
+	base := t.TempDir()
+	staged, target := filepath.Join(base, "staged"), filepath.Join(base, "target")
+	_ = os.MkdirAll(staged, 0o755)
+	_ = os.WriteFile(filepath.Join(staged, "new"), []byte("new"), 0o644)
+	_ = os.MkdirAll(target, 0o755)
+	_ = os.WriteFile(filepath.Join(target, "mine"), []byte("mine"), 0o644)
+	if err := unix.Rename(staged, target); err == nil {
+		t.Fatal("rename replaced a folder with content")
+	}
+	if got, _ := os.ReadFile(filepath.Join(target, "mine")); string(got) != "mine" {
+		t.Errorf("content changed: %q", got)
+	}
+}
+
+func TestPublishFilesRollsBackOnlyItsOwnLinks(t *testing.T) {
+	staged, target := t.TempDir(), t.TempDir()
+	for _, n := range []string{"a.nfo", "b.mkv"} {
+		_ = os.WriteFile(filepath.Join(staged, n), []byte("new"), 0o644)
+	}
+	_ = os.WriteFile(filepath.Join(target, "b.mkv"), []byte("old"), 0o644)
+	if err := publishFiles(staged, target, []string{"a.nfo", "b.mkv"}); err == nil {
+		t.Fatal("expected a conflict")
+	}
+	if _, err := os.Stat(filepath.Join(target, "a.nfo")); !errors.Is(err, os.ErrNotExist) {
+		t.Error("sidecar left behind")
+	}
+	if got, _ := os.ReadFile(filepath.Join(target, "b.mkv")); string(got) != "old" {
+		t.Errorf("existing file changed: %q", got)
+	}
+}
+
+func TestBadVideoPublishesNothing(t *testing.T) {
+	h := newHarness(t)
+	h.video("Ausloeschung.2018.German.DL.1080p.BluRay.x264-RH/rh-a.mkv")
+	h.scan()
+	h.mu.Lock()
+	h.probeErr = errors.New("not a readable video")
+	h.mu.Unlock()
+	id, err := h.s.Import(h.ctx, h.release("Ausloeschung").ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j := h.job(id); j.Status != JobFailed || !strings.Contains(j.Error, "readable") {
+		t.Fatalf("job: %+v", j)
+	}
+	if entries, _ := os.ReadDir(h.movies); len(entries) != 0 {
+		t.Errorf("library touched: %v", entries)
+	}
+	h.noStaging()
+}
+
+func TestCancelPublishesNothing(t *testing.T) {
+	h := newHarness(t)
+	copyRate = 2 << 20 // slow enough to cancel mid-copy
+	h.video("Ausloeschung.2018.German.DL.1080p.BluRay.x264-RH/rh-a.mkv")
+	h.scan()
+	id, err := h.s.Import(h.ctx, h.release("Ausloeschung").ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.wait("copying", func() bool {
+		for _, j := range h.s.Jobs(h.ctx) {
+			if j.ID == id && strings.HasPrefix(j.Stage, "Copying") && j.Done > 0 {
+				return true
+			}
+		}
+		return false
+	})
+	if err := h.s.CancelJob(h.ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if j := h.job(id); j.Status != JobCancelled {
+		t.Fatalf("job: %+v", j)
+	}
+	if entries, _ := os.ReadDir(h.movies); len(entries) != 0 {
+		t.Errorf("library touched: %v", entries)
+	}
+	h.noStaging()
+}
+
+func TestUnsafeArchiveNamesRefused(t *testing.T) {
+	for _, name := range []string{"../evil.mkv", "a/../../evil.mkv", "/etc/evil.mkv"} {
+		if err := safeInner(name); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	if err := safeInner("sub/film.mkv"); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestMultiEpisodeNFOHasOneDocumentPerEpisode(t *testing.T) {
+	a := episodeDoc("Show", tmdbEpisode{ID: 1, Name: "A"}, 1, 1, tmdbExternal{}, "f.mkv")
+	b := episodeDoc("Show", tmdbEpisode{ID: 2, Name: "B"}, 1, 2, tmdbExternal{}, "f.mkv")
+	data, err := renderNFO(a, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := xml.NewDecoder(strings.NewReader(string(data)))
+	n := 0
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		if se, ok := tok.(xml.StartElement); ok && se.Name.Local == "episodedetails" {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Errorf("%d documents", n)
+	}
+}

@@ -1,0 +1,297 @@
+package organizer
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// copyRate caps background copies, so an import never starves a stream that
+// is reading from the same NAS.
+var copyRate int64 = 90 << 20
+
+const copyBuffer = 4 << 20
+
+// openSource opens an original without updating its access time. Originals
+// stay exactly as they were.
+func openSource(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOATIME, 0)
+	if err != nil && errors.Is(err, syscall.EPERM) {
+		return os.Open(path)
+	}
+	return f, err
+}
+
+type pacer struct {
+	start time.Time
+	bytes int64
+}
+
+func (p *pacer) wait(ctx context.Context, n int) error {
+	p.bytes += int64(n)
+	due := time.Duration(float64(p.bytes) / float64(copyRate) * float64(time.Second))
+	if sleep := due - time.Since(p.start); sleep > 0 {
+		select {
+		case <-time.After(sleep):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return ctx.Err()
+}
+
+func hashFile(ctx context.Context, path string, progress func(int64)) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	// Read what is on the server, not what this machine remembers writing.
+	_ = unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED)
+	h := sha256.New()
+	buf := make([]byte, copyBuffer)
+	p := &pacer{start: time.Now()}
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			h.Write(buf[:n])
+			progress(int64(n))
+			if werr := p.wait(ctx, n); werr != nil {
+				return "", werr
+			}
+		}
+		if err == io.EOF {
+			return hex.EncodeToString(h.Sum(nil)), nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+}
+
+// copyVerified copies src to a new file and proves the copy by hashing what
+// was read from the source against what reads back from the destination.
+func copyVerified(ctx context.Context, src, dst string, onCopy, onVerify func(int64)) error {
+	in, err := openSource(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	before, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = out.Close()
+		}
+	}()
+	h := sha256.New()
+	buf := make([]byte, copyBuffer)
+	p := &pacer{start: time.Now()}
+	for {
+		n, rerr := in.Read(buf)
+		if n > 0 {
+			h.Write(buf[:n])
+			if _, err := out.Write(buf[:n]); err != nil {
+				return err
+			}
+			onCopy(int64(n))
+			if err := p.wait(ctx, n); err != nil {
+				return err
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+	if err := out.Sync(); err != nil {
+		return err
+	}
+	closed = true
+	if err := out.Close(); err != nil {
+		return err
+	}
+	after, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
+		return fmt.Errorf("the original changed while it was being copied")
+	}
+	want := hex.EncodeToString(h.Sum(nil))
+	got, err := hashFile(ctx, dst, onVerify)
+	if err != nil {
+		return err
+	}
+	if got != want {
+		return fmt.Errorf("the copy does not match the original")
+	}
+	return nil
+}
+
+// safeInner refuses archive member names that would escape the staging folder.
+func safeInner(name string) error {
+	clean := filepath.ToSlash(filepath.Clean(name))
+	if filepath.IsAbs(name) || clean == ".." || strings.HasPrefix(clean, "../") || strings.ContainsRune(name, 0) {
+		return fmt.Errorf("unsafe path in archive: %s", name)
+	}
+	return nil
+}
+
+// extractMember unpacks one file from an archive into dir, with the archive
+// tool's own integrity check, and returns where it landed.
+func extractMember(ctx context.Context, archive, member, dir string) (string, error) {
+	if err := safeInner(member); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	var args []string
+	switch strings.ToLower(filepath.Ext(archive)) {
+	case ".rar":
+		args = []string{"unrar", "x", "-p-", "-o-", "-idq", "--", archive, member, dir + "/"}
+	case ".zip":
+		args = []string{"unzip", "-n", "-qq", "--", archive, member, "-d", dir}
+	default:
+		args = []string{"7z", "x", "-p-", "-aos", "-bd", "-o" + dir, "--", archive, member}
+	}
+	cmd := exec.CommandContext(ctx, "nice", append([]string{"-n", "10"}, args...)...)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		msg := strings.TrimSpace(string(out))
+		if len(msg) > 200 {
+			msg = msg[len(msg)-200:]
+		}
+		return "", fmt.Errorf("could not extract %s: %v %s", filepath.Base(member), err, msg)
+	}
+	path := filepath.Join(dir, member)
+	if info, err := os.Stat(path); err != nil || info.Size() == 0 {
+		return "", fmt.Errorf("extraction produced no file for %s", filepath.Base(member))
+	}
+	return path, nil
+}
+
+// probeVideo proves the file is a playable video with a duration.
+func probeVideo(ctx context.Context, path string) (time.Duration, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "stream=codec_type:format=duration", "-of", "default=nw=1", path).Output()
+	if err != nil {
+		return 0, fmt.Errorf("not a readable video: %w", err)
+	}
+	var seconds float64
+	video := false
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "codec_type=video" {
+			video = true
+		}
+		if v, ok := strings.CutPrefix(line, "duration="); ok {
+			seconds, _ = strconv.ParseFloat(v, 64)
+		}
+	}
+	if !video || seconds <= 0 {
+		return 0, fmt.Errorf("not a readable video")
+	}
+	return time.Duration(seconds * float64(time.Second)), nil
+}
+
+func writeNew(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func sameDevice(a, b string) (bool, error) {
+	var sa, sb unix.Stat_t
+	if err := unix.Stat(a, &sa); err != nil {
+		return false, err
+	}
+	if err := unix.Stat(b, &sb); err != nil {
+		return false, err
+	}
+	return sa.Dev == sb.Dev, nil
+}
+
+func freeBytes(path string) (int64, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(path, &st); err != nil {
+		return 0, err
+	}
+	return int64(st.Bavail) * int64(st.Bsize), nil
+}
+
+// publishDir moves a finished folder into the library in one step. The empty
+// placeholder claims the name (Mkdir fails if it exists); rename can then only
+// replace that empty folder, and refuses if anything appeared inside it.
+func publishDir(staged, target string) error {
+	if err := os.Mkdir(target, 0o755); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("%s already exists", filepath.Base(target))
+		}
+		return err
+	}
+	// The system call, not os.Rename: Go refuses any existing directory, while
+	// rename(2) replaces an empty one and fails with ENOTEMPTY on anything else.
+	if err := unix.Rename(staged, target); err != nil {
+		_ = os.Remove(target) // only succeeds while it is still empty
+		return fmt.Errorf("publish %s: %w", filepath.Base(target), err)
+	}
+	return nil
+}
+
+// publishFiles adds files to an existing folder, in order, video last. A hard
+// link refuses to replace an existing file, so nothing can be overwritten, and
+// a failure removes only the links this call created.
+func publishFiles(stagedDir, targetDir string, names []string) error {
+	var made []string
+	for _, name := range names {
+		target := filepath.Join(targetDir, name)
+		if err := os.Link(filepath.Join(stagedDir, name), target); err != nil {
+			for _, m := range made {
+				_ = os.Remove(m)
+			}
+			if errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("%s already exists", name)
+			}
+			return err
+		}
+		made = append(made, target)
+	}
+	return nil
+}

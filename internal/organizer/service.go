@@ -96,6 +96,7 @@ type State struct {
 	Error      string         `json:"error,omitempty"`
 	Counts     map[string]int `json:"counts"`
 	Releases   []Summary      `json:"releases"`
+	Jobs       []JobView      `json:"jobs"`
 }
 
 // Options wires the service to the server.
@@ -107,6 +108,13 @@ type Options struct {
 	Items     func(context.Context) ([]media.Item, error)
 	ShowNFO   func(ctx context.Context, libraryID, show string) string
 	Lister    ArchiveLister
+	// ScanPaths has the library scanner pick up published folders.
+	ScanPaths func(lib config.Library, paths []string)
+	// Indexed reports whether the scanner has all these files yet.
+	Indexed func(ctx context.Context, paths []string) bool
+	// Probe and FetchImage default to ffprobe and TMDb's image server.
+	Probe      func(ctx context.Context, path string) (time.Duration, error)
+	FetchImage func(ctx context.Context, path string) ([]byte, error)
 }
 
 // Service keeps the current view of the download folders.
@@ -118,6 +126,14 @@ type Service struct {
 	items   func(context.Context) ([]media.Item, error)
 	showNFO func(ctx context.Context, libraryID, show string) string
 	lister  ArchiveLister
+
+	scanPaths  func(lib config.Library, paths []string)
+	indexed    func(ctx context.Context, paths []string) bool
+	probe      func(ctx context.Context, path string) (time.Duration, error)
+	fetchImage func(ctx context.Context, path string) ([]byte, error)
+	wake       chan struct{}
+	running    *runningJob
+	baseCtx    context.Context // the server's lifetime; scans outlive any request or job
 
 	mu         sync.RWMutex
 	folders    []string
@@ -142,7 +158,15 @@ func New(ctx context.Context, opts Options) *Service {
 	s := &Service{
 		db: opts.DB, log: opts.Log, tmdb: opts.TMDb, libs: opts.Libraries,
 		items: opts.Items, showNFO: opts.ShowNFO, lister: opts.Lister,
-		entries: map[string]*entry{},
+		entries:   map[string]*entry{},
+		scanPaths: opts.ScanPaths, indexed: opts.Indexed, probe: opts.Probe, fetchImage: opts.FetchImage,
+	}
+	s.baseCtx = ctx
+	if s.probe == nil {
+		s.probe = probeVideo
+	}
+	if s.fetchImage == nil {
+		s.fetchImage = downloadImage
 	}
 	var raw string
 	if err := s.db.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key = 'inbox.folders'`).Scan(&raw); err == nil {
@@ -208,7 +232,10 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value`, string(data)); err != ni
 }
 
 // Refresh starts a scan unless one is running, in which case another follows.
-func (s *Service) Refresh(ctx context.Context) {
+// The scan runs for the server's lifetime, whoever asked for it: tying it to a
+// request or a job would cancel it the moment that one ended.
+func (s *Service) Refresh(context.Context) {
+	ctx := s.baseCtx
 	s.mu.Lock()
 	if s.scanning {
 		s.again = true
@@ -247,6 +274,7 @@ func (s *Service) run(ctx context.Context) {
 		s.scanning, s.again = false, false
 		s.mu.Unlock()
 		s.scheduleRecheck(ctx)
+		s.signal() // jobs queued before a restart were waiting for this scan
 		return
 	}
 }
@@ -301,9 +329,21 @@ func (s *Service) scan(ctx context.Context) error {
 	for _, folder := range folders {
 		releases, err := Detect(ctx, folder, s.lister, time.Now())
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if firstErr == nil {
 				firstErr = fmt.Errorf("%s: %w", folder, err)
 			}
+			// A folder that can't be read right now (an unmounted disk) keeps
+			// what was known about it rather than emptying the inbox.
+			s.mu.RLock()
+			for id, old := range s.entries {
+				if old.Folder == folder && !old.Manual {
+					fresh[id] = old
+				}
+			}
+			s.mu.RUnlock()
 			continue
 		}
 		for _, r := range releases {
@@ -319,6 +359,9 @@ func (s *Service) scan(ctx context.Context) error {
 			applyFileChoices(e)
 			fresh[r.ID] = e
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	for id, e := range fresh {
@@ -545,7 +588,8 @@ func (e *entry) judgeShow(idx *Index) {
 		}
 		return
 	}
-	total, have, unnumbered := 0, 0, 0
+	total, have, unnumbered, duplicates := 0, 0, 0, 0
+	seen := map[[2]int]bool{}
 	for _, f := range e.Files {
 		if e.excluded(f.Path) {
 			continue
@@ -555,6 +599,11 @@ func (e *entry) judgeShow(idx *Index) {
 			continue
 		}
 		for n := f.Episode; n <= max(f.EpisodeEnd, f.Episode); n++ {
+			if seen[[2]int{f.Season, n}] {
+				duplicates++
+				continue
+			}
+			seen[[2]int{f.Season, n}] = true
 			total++
 			if show != nil && show.Episodes[[2]int{f.Season, n}] {
 				have++
@@ -564,6 +613,8 @@ func (e *entry) judgeShow(idx *Index) {
 	switch {
 	case unnumbered > 0:
 		e.Status, e.StatusText = StatusReview, plural(unnumbered, "file")+" without an episode number"
+	case duplicates > 0:
+		e.Status, e.StatusText = StatusReview, "Several files for the same episode: leave the extras out"
 	case show == nil:
 		e.Status, e.StatusText = StatusNew, "New show"
 	case total > 0 && have == total:
@@ -627,6 +678,13 @@ func (s *Service) State() State {
 		}
 		return st.Releases[i].Entry < st.Releases[j].Entry
 	})
+	return st
+}
+
+// StateWithJobs is the inbox plus its import queue.
+func (s *Service) StateWithJobs(ctx context.Context) State {
+	st := s.State()
+	st.Jobs = s.Jobs(ctx)
 	return st
 }
 
@@ -797,7 +855,7 @@ func (s *Service) AddManual(ctx context.Context, path string) (string, error) {
 	}
 	s.mu.Unlock()
 	if idx == nil {
-		s.Refresh(context.WithoutCancel(ctx))
+		s.Refresh(ctx)
 		return r.ID, nil
 	}
 	if s.tmdb != nil {

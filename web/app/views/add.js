@@ -98,7 +98,34 @@ function Candidates({ list, current, onPick }) {
   </ul>`;
 }
 
-function ReleaseDialog({ id, onClose, onChanged }) {
+const jobActive = (j) => j.status === "queued" || j.status === "running";
+
+function JobProgress({ job }) {
+  const pct = job.total ? Math.min(100, (job.done / job.total) * 100) : null;
+  return html`<div class="job-progress" role="status">
+    <span>${job.status === "queued" ? "Waiting in line" : job.stage || "Starting"}${pct != null ? ` · ${Math.floor(pct)}%` : ""}</span>
+    <div class=${cx(pct == null && "is-indeterminate")}><span style=${pct != null ? `width:${pct}%` : ""}></span></div>
+  </div>`;
+}
+
+function JobsPanel({ jobs, onCancel, onOpen }) {
+  const active = jobs.filter(jobActive);
+  const recent = jobs.filter((j) => !jobActive(j) && j.status !== "cancelled").slice(0, 3);
+  if (!active.length && !recent.length) return null;
+  return html`<section class="jobs" aria-label="Imports">
+    ${active.map((j) => html`<div class="job" key=${j.id}>
+      <button type="button" class="job-title" onClick=${() => onOpen(j.releaseId)}>${j.title}</button>
+      <${JobProgress} job=${j} />
+      ${j.stage !== "Publishing" && j.stage !== "Updating library" && html`<button type="button" class="btn btn-text" onClick=${() => onCancel(j.id)}>Cancel</button>`}
+    </div>`)}
+    ${recent.map((j) => html`<div class=${cx("job", j.status === "failed" && "is-failed")} key=${j.id}>
+      <button type="button" class="job-title" onClick=${() => onOpen(j.releaseId)}>${j.title}</button>
+      <span class="job-result">${j.status === "done" ? "Added to library" : j.error}${j.warnings?.length ? ` · ${j.warnings.join(" · ")}` : ""}</span>
+    </div>`)}
+  </section>`;
+}
+
+function ReleaseDialog({ id, jobs, onClose, onChanged }) {
   const [detail, setDetail] = useState(null);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -145,6 +172,28 @@ function ReleaseDialog({ id, onClose, onChanged }) {
       setResults(lists.flat());
     } catch (err) {
       toast(`Search failed: ${err.message}`, { tone: "error" });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const job = jobs.find((j) => j.releaseId === id && jobActive(j));
+  const lastJob = jobs.find((j) => j.releaseId === id);
+  const wasActive = useRef(false);
+  useEffect(() => {
+    // When the import ends, show the release as it now stands.
+    if (job) wasActive.current = true;
+    else if (wasActive.current) {
+      wasActive.current = false;
+      api(`/api/inbox/releases/${id}`).then(setDetail).catch(() => {});
+    }
+  }, [Boolean(job)]);
+  const startImport = async () => {
+    setBusy(true);
+    try {
+      await api(`/api/inbox/releases/${id}/import`, { method: "POST" });
+      onChanged();
+    } catch (e) {
+      toast(`Not started: ${e.message}`, { tone: "error" });
     } finally {
       setBusy(false);
     }
@@ -197,8 +246,12 @@ function ReleaseDialog({ id, onClose, onChanged }) {
       ${detail.choice && html`<button type="button" class="btn btn-text" disabled=${busy} onClick=${() => save(null)}>Reset my changes</button>`}
       ${detail.manual && html`<button type="button" class="btn btn-text" onClick=${removeManual}>Remove from inbox</button>`}
       <span class="set-spacer"></span>
-      ${plan.blockers?.[0] && html`<span class="review-block">${plan.blockers[0]}</span>`}
-      <button type="button" class="btn btn-primary" disabled title="Adding to the library comes in the next step">Add to library</button>
+      ${job ? html`<${JobProgress} job=${job} />`
+        : html`${lastJob?.status === "failed" && html`<span class="review-block is-error" title=${lastJob.error}>Failed: ${lastJob.error}</span>`}
+          ${plan.blockers?.[0] && !(lastJob?.status === "failed") && html`<span class="review-block">${plan.blockers[0]}</span>`}
+          <button type="button" class="btn btn-primary" disabled=${!plan.ready || busy || skipped} onClick=${startImport}>
+            ${isShow && plan.new > 0 ? `Add ${plan.new} episode${plan.new === 1 ? "" : "s"}` : "Add to library"}
+          </button>`}
     </footer>
   <//>`;
 }
@@ -268,12 +321,13 @@ export function AddView({ query, user }) {
     }
   }, []);
   useEffect(() => { load(); }, []);
+  const importing = (state?.jobs || []).some(jobActive);
   const working = state?.scanning || state?.matching;
   useEffect(() => {
-    if (!working) return undefined;
-    const t = setInterval(load, 1500);
+    if (!working && !importing) return undefined;
+    const t = setInterval(load, importing ? 1000 : 1500);
     return () => clearInterval(t);
-  }, [working]);
+  }, [working, importing]);
   // A download that is still settling moves on by itself; keep the list current.
   const settling = state?.counts?.busy || 0;
   useEffect(() => {
@@ -319,6 +373,10 @@ export function AddView({ query, user }) {
     ${settling > 0 && active.id !== "busy" && html`<button type="button" class="add-settling" onClick=${() => replaceQuery({ tab: "busy" })}>
       <span class="dot-spinner"></span> ${settling === 1 ? "1 download is" : `${settling} downloads are`} still being written and will appear here when finished
     </button>`}
+    ${state && html`<${JobsPanel} jobs=${state.jobs || []} onOpen=${setOpenId} onCancel=${async (id) => {
+      await api(`/api/inbox/jobs/${id}/cancel`, { method: "POST" }).catch((e) => toast(`Not cancelled: ${e.message}`, { tone: "error" }));
+      load();
+    }} />`}
     <div class="add-bar">
       <nav class="tabs" aria-label="Inbox">
         ${TABS.map((t) => html`<button type="button" key=${t.id} class=${cx("tab", t.id === active.id && "is-active")} aria-current=${t.id === active.id ? "true" : undefined}
@@ -330,7 +388,7 @@ export function AddView({ query, user }) {
       : state && !rows.length ? html`<${Empty} title=${state.scanning ? "Scanning…" : "Nothing here"} />`
       : html`<ul class="inbox-list">${rows.slice(0, shown).map((r) => html`<${ReleaseRow} key=${r.id} release=${r} onOpen=${setOpenId} />`)}</ul>`}
     <div ref=${sentinel} class="sentinel" aria-hidden="true"></div>
-    ${openId && html`<${ReleaseDialog} key=${openId} id=${openId} onClose=${() => setOpenId(null)} onChanged=${load} />`}
+    ${openId && html`<${ReleaseDialog} key=${openId} id=${openId} jobs=${state?.jobs || []} onClose=${() => setOpenId(null)} onChanged=${load} />`}
     ${browsing && html`<${BrowseDialog} onClose=${() => setBrowsing(false)} onAdded=${(id) => { setBrowsing(false); load(); setOpenId(id); }} />`}
   </main>`;
 }

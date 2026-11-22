@@ -260,6 +260,8 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("PUT /api/inbox/releases/{id}/choice", a.inboxChoiceSave)
 	mux.HandleFunc("DELETE /api/inbox/releases/{id}/choice", a.inboxChoiceDelete)
 	mux.HandleFunc("DELETE /api/inbox/releases/{id}/manual", a.inboxManualRemove)
+	mux.HandleFunc("POST /api/inbox/releases/{id}/import", a.inboxImport)
+	mux.HandleFunc("POST /api/inbox/jobs/{id}/cancel", a.inboxJobCancel)
 	mux.Handle("/", webClient())
 	return logging(a.log, a.authGate(mux))
 }

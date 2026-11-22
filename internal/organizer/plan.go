@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 // PlannedFile is one file and the name it would get in the library.
@@ -116,7 +117,14 @@ func (s *Service) buildPlan(ctx context.Context, e *entry, idx *Index) Plan {
 			p.Blockers = append(p.Blockers, problem)
 		}
 	}
-	if p.Unsolved > 0 {
+	duplicate := false
+	for _, f := range p.Files {
+		duplicate = duplicate || strings.HasPrefix(f.Note, "Same episode as")
+	}
+	switch {
+	case duplicate:
+		p.Blockers = append(p.Blockers, "Several files for the same episode: leave the extras out")
+	case p.Unsolved > 0:
 		p.Blockers = append(p.Blockers, "Some files have no target yet")
 	}
 	if p.New == 0 && len(p.Blockers) == 0 {

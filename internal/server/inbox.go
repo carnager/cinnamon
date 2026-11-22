@@ -10,13 +10,14 @@ import (
 	"strings"
 	"time"
 
+	"popcorn/internal/config"
 	"popcorn/internal/media"
 	"popcorn/internal/organizer"
 )
 
 // The inbox: downloads waiting to become library titles. All of it is
-// admin-only. So far it only reads the download folders and plans names;
-// nothing here writes to a download or to the library.
+// admin-only. Downloads are only ever read. The library is written to only by
+// an import the admin started, and only by adding new files.
 
 const inboxMaxAge = 5 * time.Minute
 
@@ -44,8 +45,14 @@ func (a *App) startOrganizer() {
 			path, _ := a.store.ShowNFOPath(ctx, libraryID, show)
 			return path
 		},
-		Lister: organizer.NewShellLister(),
+		Lister:    organizer.NewShellLister(),
+		ScanPaths: func(lib config.Library, paths []string) { a.enqueueScopedScan(lib, paths) },
+		Indexed: func(ctx context.Context, paths []string) bool {
+			items, err := a.store.ItemsByPaths(ctx, paths)
+			return err == nil && len(items) >= len(paths)
+		},
 	})
+	a.organizer.Start(a.ctx)
 }
 
 func (a *App) requireInbox(w http.ResponseWriter, r *http.Request) bool {
@@ -64,7 +71,35 @@ func (a *App) inboxState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.organizer.RefreshIfStale(a.ctx, inboxMaxAge)
-	writeJSON(w, http.StatusOK, a.organizer.State())
+	writeJSON(w, http.StatusOK, a.organizer.StateWithJobs(r.Context()))
+}
+
+func (a *App) inboxImport(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	id, err := a.organizer.Import(r.Context(), r.PathValue("id"))
+	if err != nil {
+		inboxError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]int64{"job": id})
+}
+
+func (a *App) inboxJobCancel(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		http.Error(w, "invalid job", http.StatusBadRequest)
+		return
+	}
+	if err := a.organizer.CancelJob(r.Context(), id); err != nil {
+		inboxError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (a *App) inboxScan(w http.ResponseWriter, r *http.Request) {

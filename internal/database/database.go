@@ -585,6 +585,20 @@ CREATE TABLE IF NOT EXISTS app_updates (
 			choice_json TEXT NOT NULL,
 			updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 		)`,
+		`CREATE TABLE IF NOT EXISTS organizer_jobs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			release_id TEXT NOT NULL,
+			title TEXT NOT NULL,
+			status TEXT NOT NULL,
+			stage TEXT,
+			error TEXT,
+			warnings TEXT,
+			target TEXT,
+			release_size INTEGER NOT NULL DEFAULT 0,
+			release_mod INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			finished_at TEXT
+		)`,
 		`CREATE TABLE IF NOT EXISTS organizer_manual (
 			path TEXT PRIMARY KEY,
 			added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP

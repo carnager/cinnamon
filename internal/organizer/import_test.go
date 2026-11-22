@@ -644,6 +644,26 @@ func TestCancelPublishesNothing(t *testing.T) {
 	h.noStaging()
 }
 
+func TestCopyMatchesAndKeepsTheOriginal(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	data := []byte(strings.Repeat("video", 200000))
+	if err := os.WriteFile(src, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var seen int64
+	if err := copyFile(context.Background(), src, dst, func(n int64) { seen += n }); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(dst)
+	if string(got) != string(data) || seen != int64(len(data)) {
+		t.Errorf("copied %d bytes, reported %d", len(got), seen)
+	}
+	if err := copyFile(context.Background(), src, dst, func(int64) {}); err == nil {
+		t.Error("overwrote an existing file")
+	}
+}
+
 func TestUnsafeArchiveNamesRefused(t *testing.T) {
 	for _, name := range []string{"../evil.mkv", "a/../../evil.mkv", "/etc/evil.mkv"} {
 		if err := safeInner(name); err == nil {

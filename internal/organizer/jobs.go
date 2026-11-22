@@ -397,16 +397,7 @@ func (s *Service) importRelease(ctx context.Context, r *runningJob, size, mod in
 			_ = os.RemoveAll(tmp)
 		} else {
 			s.setStage(r, "Copying"+label, f.Size)
-			verifying := false
-			count := func(n int64) { r.done.Add(n) }
-			onVerify := func(n int64) {
-				if !verifying {
-					verifying = true
-					s.setStage(r, "Verifying"+label, f.Size)
-				}
-				r.done.Add(n)
-			}
-			if err := copyVerified(ctx, source, dst, count, onVerify); err != nil {
+			if err := copyFile(ctx, source, dst, func(n int64) { r.done.Add(n) }); err != nil {
 				return "", warnings, err
 			}
 		}

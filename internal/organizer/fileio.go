@@ -2,8 +2,6 @@ package organizer
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -18,7 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// copyRate limits copying and verifying, in bytes per second. 0 means full
+// copyRate limits copying, in bytes per second. 0 means full
 // speed, which is the default; tests slow it down to cancel a running copy.
 var copyRate int64
 
@@ -55,38 +53,9 @@ func (p *pacer) wait(ctx context.Context, n int) error {
 	return ctx.Err()
 }
 
-func hashFile(ctx context.Context, path string, progress func(int64)) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	// Read what is on the server, not what this machine remembers writing.
-	_ = unix.Fadvise(int(f.Fd()), 0, 0, unix.FADV_DONTNEED)
-	h := sha256.New()
-	buf := make([]byte, copyBuffer)
-	p := &pacer{start: time.Now()}
-	for {
-		n, err := f.Read(buf)
-		if n > 0 {
-			h.Write(buf[:n])
-			progress(int64(n))
-			if werr := p.wait(ctx, n); werr != nil {
-				return "", werr
-			}
-		}
-		if err == io.EOF {
-			return hex.EncodeToString(h.Sum(nil)), nil
-		}
-		if err != nil {
-			return "", err
-		}
-	}
-}
-
-// copyVerified copies src to a new file and proves the copy by hashing what
-// was read from the source against what reads back from the destination.
-func copyVerified(ctx context.Context, src, dst string, onCopy, onVerify func(int64)) error {
+// copyFile copies src to a new file, flushes it to the server and checks that
+// the size is right and that the original didn't change meanwhile.
+func copyFile(ctx context.Context, src, dst string, onCopy func(int64)) error {
 	in, err := openSource(src)
 	if err != nil {
 		return err
@@ -106,16 +75,16 @@ func copyVerified(ctx context.Context, src, dst string, onCopy, onVerify func(in
 			_ = out.Close()
 		}
 	}()
-	h := sha256.New()
 	buf := make([]byte, copyBuffer)
 	p := &pacer{start: time.Now()}
+	var written int64
 	for {
 		n, rerr := in.Read(buf)
 		if n > 0 {
-			h.Write(buf[:n])
 			if _, err := out.Write(buf[:n]); err != nil {
 				return err
 			}
+			written += int64(n)
 			onCopy(int64(n))
 			if err := p.wait(ctx, n); err != nil {
 				return err
@@ -142,13 +111,12 @@ func copyVerified(ctx context.Context, src, dst string, onCopy, onVerify func(in
 	if after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
 		return fmt.Errorf("the original changed while it was being copied")
 	}
-	want := hex.EncodeToString(h.Sum(nil))
-	got, err := hashFile(ctx, dst, onVerify)
+	copied, err := os.Stat(dst)
 	if err != nil {
 		return err
 	}
-	if got != want {
-		return fmt.Errorf("the copy does not match the original")
+	if written != before.Size() || copied.Size() != before.Size() {
+		return fmt.Errorf("the copy is incomplete")
 	}
 	return nil
 }

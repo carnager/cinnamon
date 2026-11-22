@@ -531,6 +531,34 @@ func TestFailedExtrasDoNotFailTheImport(t *testing.T) {
 	}
 }
 
+// A release under another name: the title is in the library, but only the
+// user can say this download is that title.
+func TestUnsureMatchOfALibraryTitle(t *testing.T) {
+	h := newHarness(t)
+	dir := filepath.Join(h.movies, "Ausloeschung (2018)")
+	_ = os.MkdirAll(dir, 0o755)
+	h.items = []media.Item{{Kind: "movie", LibraryID: "movies", Title: "Auslöschung", Year: 2018, TMDbID: "10", Path: filepath.Join(dir, "Ausloeschung (2018).mkv")}}
+	h.video("Arachnid.2018.German.720p.BluRay.x264-X/x.mkv")
+	h.scan()
+	r := h.release("Arachnid")
+	if r.Status != StatusReview || r.StatusText != "Probably in your library: Auslöschung" {
+		t.Fatalf("%s: %s", r.Status, r.StatusText)
+	}
+	d, err := h.s.Detail(h.ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Plan.MaybeAs != dir || d.Plan.Files[0].Note != "In your library, if this match is right" || d.Plan.Ready {
+		t.Fatalf("plan: %+v", d.Plan)
+	}
+	if err := h.s.SetChoice(h.ctx, r.ID, &Choice{Kind: "movie", TMDbID: 10}); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ = h.s.Detail(h.ctx, r.ID); d.Status != StatusInLibrary {
+		t.Fatalf("after confirming: %s (%s)", d.Status, d.StatusText)
+	}
+}
+
 func TestImportNeverOverwrites(t *testing.T) {
 	h := newHarness(t)
 	h.video("Ausloeschung.2018.German.DL.1080p.BluRay.x264-RH/rh-a.mkv")

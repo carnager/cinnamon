@@ -25,10 +25,12 @@ type PlannedFile struct {
 
 // Plan is what adding a release would do. Building it changes nothing.
 type Plan struct {
-	Kind     string        `json:"kind"`
-	Root     string        `json:"root,omitempty"`
-	Folder   string        `json:"folder,omitempty"`
-	ExistsAs string        `json:"existsAs,omitempty"`
+	Kind     string `json:"kind"`
+	Root     string `json:"root,omitempty"`
+	Folder   string `json:"folder,omitempty"`
+	ExistsAs string `json:"existsAs,omitempty"`
+	// MaybeAs is the library folder of this match while it is unconfirmed.
+	MaybeAs  string        `json:"maybeAs,omitempty"`
 	Files    []PlannedFile `json:"files"`
 	New      int           `json:"new"`
 	Existing int           `json:"existing"`
@@ -144,6 +146,7 @@ func (s *Service) planMovie(e *entry, idx *Index, p *Plan, base func(File) Plann
 	p.Folder = MovieBase(e.Match.Title, e.Match.Year)
 	have := idx.Movie(e.Match.ID)
 	if have != nil && !e.trusted(have.Title) {
+		p.MaybeAs = have.Dir
 		have = nil
 	}
 	if have != nil {
@@ -172,6 +175,8 @@ func (s *Service) planMovie(e *entry, idx *Index, p *Plan, base func(File) Plann
 		switch {
 		case have != nil:
 			pf.State, pf.Note = "exists", "Already in the library"
+		case p.MaybeAs != "":
+			pf.State, pf.Note = "exists", "In your library, if this match is right"
 		case idx.MoviesRoot != "" && exists(filepath.Join(idx.MoviesRoot, p.Folder)):
 			pf.State, pf.Note = "exists", "A folder with this name already exists"
 		default:
@@ -190,6 +195,9 @@ func (s *Service) planShow(ctx context.Context, e *entry, idx *Index, p *Plan, b
 		show = idx.Show(e.Match.ID, e.Match.Title, e.Match.OriginalTitle, e.Title)
 	} else {
 		p.Blockers = append(p.Blockers, "Confirm the match first")
+		if s := idx.ShowByID(e.Match.ID); s != nil {
+			p.MaybeAs = s.Dir
+		}
 	}
 	showName, folder := e.Match.Title, ShowFolder(e.Match.Title, e.Match.Year)
 	if show != nil {

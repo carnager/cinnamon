@@ -591,6 +591,12 @@ func (e *entry) judgeMovie(idx *Index) {
 		return
 	}
 	e.reviewState()
+	if e.Match != nil {
+		if have := idx.Movie(e.Match.ID); have != nil {
+			e.StatusText = "Probably in your library: " + have.Title
+			return
+		}
+	}
 	if hint := idx.MovieByName(e.Title, e.Year); hint != nil {
 		e.StatusText = "Maybe in your library: " + hint.Title
 	}
@@ -607,6 +613,12 @@ func (e *entry) judgeShow(idx *Index) {
 	}
 	if show == nil && (e.Match == nil || !e.Match.Confident) {
 		e.reviewState()
+		if e.Match != nil {
+			if have := idx.ShowByID(e.Match.ID); have != nil {
+				e.StatusText = "Probably your show: " + have.Title
+				return
+			}
+		}
 		if hint := idx.ShowByName(e.Title); hint != nil {
 			e.StatusText = "Maybe your show: " + hint.Title
 		}

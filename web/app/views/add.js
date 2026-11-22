@@ -318,7 +318,7 @@ function ReleaseDialog({ id, jobs, onClose, onChanged }) {
           <header class="review-head"><h3>Files and final names</h3>
             <span class="plan-count">${plan.new} new${plan.existing ? ` · ${plan.existing} already there` : ""}${plan.unresolved ? ` · ${plan.unresolved} need input` : ""}</span>
           </header>
-          ${plan.root && plan.folder && html`<p class="plan-root" title=${plan.root}>${plan.existsAs ? "Into existing: " : "New folder: "}<code>${plan.folder}</code></p>`}
+          ${plan.root && plan.folder && html`<p class="plan-root" title=${plan.root}>${plan.existsAs ? "Into existing: " : plan.maybeAs ? "Probably already in your library: " : "New folder: "}<code>${plan.maybeAs ? plan.maybeAs.split("/").pop() : plan.folder}</code></p>`}
           <ul class="plan-files">${plan.files.map((f) => html`<${FileRow} key=${f.source} file=${f} isShow=${isShow} onChange=${setFile} />`)}</ul>
         </section>`}
       ${detail.kind === "ignored" && html`<p class="review-none">${detail.reason}</p>`}
@@ -332,10 +332,12 @@ function ReleaseDialog({ id, jobs, onClose, onChanged }) {
         : html`${lastJob?.status === "failed" && html`<span class="review-block is-error" title=${lastJob.error}>Failed: ${lastJob.error}</span>`}
           ${detail.status === "in_library"
             ? html`<span class=${cx("inbox-status", `tone-${STATUS_TONE.in_library}`)}>In your library</span>`
-            : html`${plan.blockers?.[0] && !(lastJob?.status === "failed") && html`<span class="review-block">${plan.blockers[0]}</span>`}
-              <button type="button" class="btn btn-primary" disabled=${!plan.ready || busy || skipped} onClick=${startImport}>
-                ${isShow && plan.new > 0 ? `Add ${plan.new} episode${plan.new === 1 ? "" : "s"}` : "Add to library"}
-              </button>`}`}
+            : detail.match && !detail.match.confident && !skipped
+              ? html`<button type="button" class="btn btn-primary btn-confirm" disabled=${busy} onClick=${() => pick(detail.match)}>This is the right match</button>`
+              : html`${plan.blockers?.[0] && !(lastJob?.status === "failed") && html`<span class="review-block">${plan.blockers[0]}</span>`}
+                <button type="button" class="btn btn-primary" disabled=${!plan.ready || busy || skipped} onClick=${startImport}>
+                  ${isShow && plan.new > 0 ? `Add ${plan.new} episode${plan.new === 1 ? "" : "s"}` : "Add to library"}
+                </button>`}`}
     </footer>
   <//>`;
 }

@@ -84,19 +84,20 @@ function TitlePreview({ match }) {
   const [state, setState] = useState(null);
   useEffect(() => {
     let live = true;
-    setState(null);
+    // The previous title stays, dimmed, until the next one is here: no jump.
     api(q("/api/inbox/preview", { kind: match.kind, id: match.id }))
-      .then((p) => live && setState({ p }))
+      .then((p) => live && setState({ p, poster: match.poster }))
       .catch(() => live && setState({ failed: true }));
     return () => { live = false; };
   }, [match.kind, match.id]);
   if (!state) return html`<section class="preview is-loading" aria-busy="true"><div class="preview-skeleton"></div></section>`;
   if (state.failed) return html`<p class="review-none">Story and cast could not be loaded.</p>`;
   const p = state.p;
+  const stale = p.id !== match.id || p.kind !== match.kind;
   const facts = [p.year, p.runtime ? `${p.runtime} min` : "", p.rating ? `★ ${p.rating.toFixed(1)}` : "", (p.genres || []).join(", ")].filter(Boolean);
-  return html`<section class="preview">
+  return html`<section class=${cx("preview", stale && "is-stale")}>
     <div class="preview-top">
-      ${match.poster ? html`<img class="preview-poster" src=${posterUrl(match.poster, "w342")} alt="" decoding="async" />` : html`<${Poster} path="" title=${p.title} />`}
+      ${state.poster ? html`<img class="preview-poster" src=${posterUrl(state.poster, "w342")} alt="" decoding="async" />` : html`<${Poster} path="" title=${p.title} />`}
       <div class="preview-copy">
         <strong>${p.title}</strong>
         ${p.originalTitle && p.originalTitle !== p.title && html`<em>${p.originalTitle}</em>`}
@@ -246,16 +247,16 @@ function ReleaseDialog({ id, jobs, onClose, onChanged }) {
   const isShow = plan.kind === "tv";
   const skipped = Boolean(choice.skip);
   const list = results ?? detail.candidates;
-  return html`<${Modal} title=${detail.match?.title || detail.title || detail.entry} onClose=${onClose} class="modal-wide">
+  return html`<${Modal} title=${detail.match?.title || detail.title || detail.entry} onClose=${onClose} class="modal-wide modal-review">
     <div class=${cx("review", busy && "is-busy")}>
       <p class="review-entry" title=${`${detail.folder}/${detail.entry}`}>${detail.entry}</p>
       <p class=${cx("inbox-status", `tone-${STATUS_TONE[detail.status]}`)}>${detail.statusText}</p>
       ${detail.problems?.length > 0 && html`<ul class="review-problems">${detail.problems.map((p) => html`<li key=${p}>${p}</li>`)}</ul>`}
       ${detail.matchError && html`<p class="set-result is-error">TMDb: ${detail.matchError}</p>`}
 
-      ${detail.kind !== "ignored" && detail.match && html`<${TitlePreview} match=${detail.match} />`}
       ${detail.kind !== "ignored" && html`
-        <section>
+        <div class="review-pick">
+        <section class="review-matches">
           <header class="review-head"><h3>What is it?</h3>
             <span class="segmented" role="group" aria-label="Type">
               <button type="button" class=${cx(plan.kind === "movie" && "is-on")} aria-pressed=${plan.kind === "movie"} onClick=${() => setKind("movie")}>Movie</button>
@@ -269,6 +270,8 @@ function ReleaseDialog({ id, jobs, onClose, onChanged }) {
           <${Candidates} list=${list} current=${detail.match} onPick=${pick} />
           ${list && !list.length && html`<p class="review-none">No matches. Try another spelling.</p>`}
         </section>
+        ${detail.match ? html`<${TitlePreview} match=${detail.match} />` : html`<p class="review-none review-nopick">Pick a match to see its story and cast.</p>`}
+        </div>
         <section>
           <header class="review-head"><h3>Files and final names</h3>
             <span class="plan-count">${plan.new} new${plan.existing ? ` · ${plan.existing} already there` : ""}${plan.unresolved ? ` · ${plan.unresolved} need input` : ""}</span>

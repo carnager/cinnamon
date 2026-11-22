@@ -298,6 +298,7 @@ function ReleaseDialog({ id, jobs, onClose, onChanged }) {
       ${detail.kind !== "ignored" && html`
         <div class="review-pick">
         <section class="review-matches">
+          <${ReleaseInfo} id=${id} version=${JSON.stringify(choice.files || {})} />
           <header class="review-head"><h3>What is it?</h3>
             <span class="segmented" role="group" aria-label="Type">
               <button type="button" class=${cx(plan.kind === "movie" && "is-on")} aria-pressed=${plan.kind === "movie"} onClick=${() => setKind("movie")}>Movie</button>
@@ -310,7 +311,6 @@ function ReleaseDialog({ id, jobs, onClose, onChanged }) {
           </form>
           <${Candidates} list=${list} current=${detail.match} onPick=${pick} />
           ${list && !list.length && html`<p class="review-none">No matches. Try another spelling.</p>`}
-          <${ReleaseInfo} id=${id} version=${JSON.stringify(choice.files || {})} />
         </section>
         ${detail.match ? html`<${TitlePreview} match=${detail.match} />` : html`<p class="review-none review-nopick">Pick a match to see its story and cast.</p>`}
         </div>

@@ -759,7 +759,7 @@ a.person:hover strong { color: var(--accent); }
   .review-pick { grid-template-columns: minmax(0, 1fr); gap: 16px; }
   .review-pick .cand-list { max-height: 250px; }
 }
-.release-info { margin-top: 8px; padding: 12px; border-radius: var(--radius-s); background: var(--surface); gap: 8px !important; }
+.release-info { margin-bottom: 6px; padding: 12px; border-radius: var(--radius-s); background: var(--surface); gap: 8px !important; }
 .release-info h3 { margin: 0; font-size: 13px; color: var(--text-2); }
 .release-info p { margin: 0; }
 .release-skeleton { height: 74px; }

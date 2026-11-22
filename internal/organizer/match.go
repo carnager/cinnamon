@@ -33,6 +33,97 @@ const (
 	clearMargin    = 0.04
 )
 
+const maxCandidates = 12
+
+func candidateKey(c Candidate) string { return fmt.Sprintf("%s:%d", c.Kind, c.ID) }
+
+// rankLaterHits keeps the broader searches from outvoting the first one. TMDb
+// finds "The Boy and the Heron" under its German title, which shares no words
+// with the release, so a looser search's "The Boy and the Crow" would score
+// higher. A later hit may only lead if it has the same name and year.
+func rankLaterHits(list []Candidate, first map[string]bool, title string, year int) {
+	earned := func(c Candidate) bool {
+		if first[candidateKey(c)] {
+			return true
+		}
+		same := max(nameSimilarity(title, c.Title), nameSimilarity(title, c.OriginalTitle)) >= 0.92
+		return same && (year == 0 || c.Year == 0 || abs(year-c.Year) <= 1)
+	}
+	top := -1.0
+	for _, c := range list {
+		if earned(c) && c.Score > top {
+			top = c.Score
+		}
+	}
+	for i := range list {
+		if !earned(list[i]) && list[i].Score >= top {
+			list[i].Score = top - 0.01
+		}
+	}
+}
+
+// Words whose ae, oe or ue is not an umlaut and that the rules below miss.
+var notUmlauts = map[string]bool{
+	"phoenix": true, "goethe": true, "poesie": true, "poet": true, "poetry": true, "coen": true, "noel": true, "oedipus": true,
+	"zoey": true, "boeing": true, "caesar": true, "maestro": true, "aeon": true, "blues": true, "clues": true, "guerilla": true,
+	"guerrilla": true, "buenos": true, "puerto": true, "fuego": true, "nueva": true, "nuevo": true,
+}
+
+var reWord = regexp.MustCompile(`\pL+`)
+
+// restoreUmlauts undoes the ASCII spelling of German release names, word by
+// word: "Toedliche Verfuehrung" is "Tödliche Verführung", while Abenteuer,
+// neue, Frauen, Blue, Queen, Joe, Michael and Samuel stay as they are.
+func restoreUmlauts(s string) string {
+	return reWord.ReplaceAllStringFunc(s, restoreWord)
+}
+
+func restoreWord(word string) string {
+	lower := []rune(strings.ToLower(word))
+	if notUmlauts[string(lower)] {
+		return word
+	}
+	runes := []rune(word)
+	if len(runes) != len(lower) {
+		return word
+	}
+	umlaut := map[rune][2]rune{'a': {'ä', 'Ä'}, 'o': {'ö', 'Ö'}, 'u': {'ü', 'Ü'}}
+	var b strings.Builder
+	for i := 0; i < len(runes); i++ {
+		u, vowel := umlaut[lower[i]]
+		if !vowel || i+1 >= len(runes) || lower[i+1] != 'e' {
+			b.WriteRune(runes[i])
+			continue
+		}
+		last := i+2 == len(runes) // Joe, Chloe, Blue, True
+		next := rune(0)
+		if !last {
+			next = lower[i+2]
+		}
+		keep := last
+		switch lower[i] {
+		case 'a':
+			keep = keep || next == 'l' // Michael, Israel
+		case 'u':
+			keep = keep || next == 'l' // Samuel, Duell
+			if i > 0 && strings.ContainsRune("aeiq", lower[i-1]) {
+				keep = true // Frauen, neue, Queen
+			}
+		}
+		if keep {
+			b.WriteRune(runes[i])
+			continue
+		}
+		if runes[i] == lower[i] {
+			b.WriteRune(u[0])
+		} else {
+			b.WriteRune(u[1])
+		}
+		i++
+	}
+	return b.String()
+}
+
 var reUmlautSpelling = strings.NewReplacer("ae", "ä", "oe", "ö", "ue", "ü", "Ae", "Ä", "Oe", "Ö", "Ue", "Ü")
 
 func tokens(s string) []string {
@@ -213,35 +304,58 @@ func (s *Service) Search(ctx context.Context, kind, title string, year int) ([]C
 		q string
 		y int
 	}
-	attempts := []attempt{{title, year}}
-	if year > 0 {
-		attempts = append(attempts, attempt{title, 0})
-	}
-	if restored := reUmlautSpelling.Replace(title); restored != title {
-		attempts = append(attempts, attempt{restored, year})
-	}
-	if words := strings.Fields(title); len(words) >= 4 {
-		short := strings.Join(words[:(len(words)+1)/2], " ")
-		attempts = append(attempts, attempt{short, year})
-		if restored := reUmlautSpelling.Replace(short); restored != short {
-			attempts = append(attempts, attempt{restored, year})
+	var attempts []attempt
+	seen := map[attempt]bool{}
+	add := func(q string) {
+		for _, y := range []int{year, 0} {
+			if a := (attempt{q, y}); !seen[a] {
+				seen[a] = true
+				attempts = append(attempts, a)
+			}
 		}
 	}
+	spellings := func(q string) {
+		add(q)
+		add(restoreUmlauts(q))
+		add(reUmlautSpelling.Replace(q)) // "Muell": the rules can't know every word
+	}
+	spellings(title)
+	if words := strings.Fields(title); len(words) >= 4 {
+		spellings(strings.Join(words[:(len(words)+1)/2], " "))
+	}
+	// Keep looking until something really fits: a loose hit on one spelling
+	// must not hide the right title under another.
 	var list []Candidate
+	have := map[string]bool{}
+	first := map[string]bool{}
 	for _, a := range attempts {
 		found, err := s.searchOnce(ctx, kind, a.q, a.y)
 		if err != nil {
 			return nil, err
 		}
-		if len(found) > 0 {
-			list = found
+		good := false
+		for _, c := range found {
+			c.Score = scoreCandidate(title, year, c)
+			good = good || c.Score >= confidentScore
+			if k := candidateKey(c); !have[k] {
+				have[k] = true
+				list = append(list, c)
+			}
+		}
+		if len(first) == 0 {
+			for _, c := range found {
+				first[candidateKey(c)] = true
+			}
+		}
+		if good {
 			break
 		}
 	}
-	for i := range list {
-		list[i].Score = scoreCandidate(title, year, list[i])
-	}
+	rankLaterHits(list, first, title, year)
 	sort.SliceStable(list, func(i, j int) bool { return list[i].Score > list[j].Score })
+	if len(list) > maxCandidates {
+		list = list[:maxCandidates]
+	}
 	return list, nil
 }
 

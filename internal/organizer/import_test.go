@@ -559,6 +559,40 @@ func TestUnsureMatchOfALibraryTitle(t *testing.T) {
 	}
 }
 
+type spellingTMDb struct {
+	fakeTMDb
+	mu      sync.Mutex
+	queries []string
+}
+
+func (f *spellingTMDb) Get(_ context.Context, path string, values url.Values, dest any) error {
+	f.mu.Lock()
+	f.queries = append(f.queries, values.Get("query"))
+	f.mu.Unlock()
+	body := `{"results":[]}`
+	switch values.Get("query") {
+	case "Die neuen Tödliche":
+		body = `{"results":[{"id":1,"title":"Etwas ganz anderes","release_date":"1990-01-01"}]}`
+	case "Die neuen Tödliche Verführung":
+		body = `{"results":[{"id":2,"title":"Die neuen Tödliche Verführung","release_date":"2013-01-01"}]}`
+	}
+	return json.Unmarshal([]byte(body), dest)
+}
+
+// The word "neuen" must survive while the umlauts around it come back.
+func TestSearchRestoresOnlyRealUmlauts(t *testing.T) {
+	h := newHarness(t)
+	f := &spellingTMDb{}
+	h.s.tmdb = f
+	list, err := h.s.Search(h.ctx, "movie", "Die neuen Toedliche Verfuehrung", 2013)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) == 0 || list[0].ID != 2 || list[0].Score < confidentScore {
+		t.Fatalf("got %+v (asked %v)", list, f.queries)
+	}
+}
+
 func TestImportNeverOverwrites(t *testing.T) {
 	h := newHarness(t)
 	h.video("Ausloeschung.2018.German.DL.1080p.BluRay.x264-RH/rh-a.mkv")

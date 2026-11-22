@@ -39,3 +39,48 @@ func TestNaming(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+func TestRestoreUmlauts(t *testing.T) {
+	for in, want := range map[string]string{
+		"Toedliche Verfuehrung":                "Tödliche Verführung",
+		"toedliche verfuehrung":                "tödliche verführung",
+		"Under the Skin Toedliche Verfuehrung": "Under the Skin Tödliche Verführung",
+		"Ueber die Raeuber und Maedchen":       "Über die Räuber und Mädchen",
+		"Fuer den Koenig":                      "Für den König",
+		"Der Baer":                             "Der Bär",
+		"Ausloeschung":                         "Auslöschung",
+		"Die neuen Abenteuer der Frauen":       "Die neuen Abenteuer der Frauen",
+		"Blue True Rescue Queen":               "Blue True Rescue Queen",
+		"Joe Chloe Poe Phoenix":                "Joe Chloe Poe Phoenix",
+		"Michael Israel Samuel Duell":          "Michael Israel Samuel Duell",
+		"Neue Grauen Mauern Sauerkraut":        "Neue Grauen Mauern Sauerkraut",
+		"Das Abenteuer der Maedchen":           "Das Abenteuer der Mädchen",
+	} {
+		if got := restoreUmlauts(in); got != want {
+			t.Errorf("%q: got %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestLaterSearchesDoNotOutvoteTheFirst(t *testing.T) {
+	const title = "The Boy and the Heron"
+	right := Candidate{Kind: "movie", ID: 1, Title: "Der Junge und der Reiher", OriginalTitle: "Kimitachi", Year: 2023}
+	loose := Candidate{Kind: "movie", ID: 2, Title: "The Boy and the Crow", Year: 2015}
+	same := Candidate{Kind: "movie", ID: 3, Title: "The Boy and the Heron", Year: 2023}
+	oldNamesake := Candidate{Kind: "movie", ID: 4, Title: "The Boy and the Heron", Year: 1970}
+	for _, c := range []*Candidate{&right, &loose, &same, &oldNamesake} {
+		c.Score = scoreCandidate(title, 2023, *c)
+	}
+	list := []Candidate{right, loose, oldNamesake}
+	rankLaterHits(list, map[string]bool{candidateKey(right): true}, title, 2023)
+	for _, c := range list[1:] {
+		if c.Score >= list[0].Score {
+			t.Errorf("%s (%d) outranks the first search's result", c.Title, c.Year)
+		}
+	}
+	list = []Candidate{right, same}
+	rankLaterHits(list, map[string]bool{candidateKey(right): true}, title, 2023)
+	if list[1].Score <= list[0].Score {
+		t.Error("an exact name and year should lead")
+	}
+}

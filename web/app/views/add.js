@@ -274,6 +274,13 @@ export function AddView({ query, user }) {
     const t = setInterval(load, 1500);
     return () => clearInterval(t);
   }, [working]);
+  // A download that is still settling moves on by itself; keep the list current.
+  const settling = state?.counts?.busy || 0;
+  useEffect(() => {
+    if (!settling || working) return undefined;
+    const t = setInterval(load, 5000);
+    return () => clearInterval(t);
+  }, [settling, working]);
   useEffect(() => { setShown(PAGE); window.scrollTo(0, 0); }, [tab]);
 
   const active = TABS.find((t) => t.id === tab) || TABS[0];
@@ -309,6 +316,9 @@ export function AddView({ query, user }) {
     ${state?.error && html`<div class="set-result is-error">${state.error}</div>`}
     ${state?.matching && html`<div class="add-progress" role="status"><span>Matching ${state.matchDone} of ${state.matchTotal}</span>
       <div><span style=${`width:${state.matchTotal ? (state.matchDone / state.matchTotal) * 100 : 0}%`}></span></div></div>`}
+    ${settling > 0 && active.id !== "busy" && html`<button type="button" class="add-settling" onClick=${() => replaceQuery({ tab: "busy" })}>
+      <span class="dot-spinner"></span> ${settling === 1 ? "1 download is" : `${settling} downloads are`} still being written and will appear here when finished
+    </button>`}
     <div class="add-bar">
       <nav class="tabs" aria-label="Inbox">
         ${TABS.map((t) => html`<button type="button" key=${t.id} class=${cx("tab", t.id === active.id && "is-active")} aria-current=${t.id === active.id ? "true" : undefined}

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"popcorn/internal/config"
@@ -129,7 +130,12 @@ type Service struct {
 	matchTotal int
 	scannedAt  time.Time
 	lastErr    string
+	recheck    bool
+	lastViewed atomic.Int64
 }
+
+// recheckWhileViewed limits automatic rescans to when someone is using the page.
+const recheckWhileViewed = 10 * time.Minute
 
 // New loads the saved settings.
 func New(ctx context.Context, opts Options) *Service {
@@ -240,8 +246,38 @@ func (s *Service) run(ctx context.Context) {
 		}
 		s.scanning, s.again = false, false
 		s.mu.Unlock()
+		s.scheduleRecheck(ctx)
 		return
 	}
+}
+
+// scheduleRecheck looks again once a download still being written has had time
+// to settle, so it moves on from "Downloading" without another manual rescan.
+func (s *Service) scheduleRecheck(ctx context.Context) {
+	if ctx.Err() != nil || time.Since(time.Unix(0, s.lastViewed.Load())) > recheckWhileViewed {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	busy := false
+	for _, e := range s.entries {
+		if e.Busy {
+			busy = true
+			break
+		}
+	}
+	if !busy || s.recheck {
+		return
+	}
+	s.recheck = true
+	time.AfterFunc(settleTime+settleTime/10, func() {
+		s.mu.Lock()
+		s.recheck = false
+		s.mu.Unlock()
+		if ctx.Err() == nil {
+			s.Refresh(ctx)
+		}
+	})
 }
 
 func (s *Service) buildIndex(ctx context.Context) (*Index, error) {
@@ -570,6 +606,7 @@ func (e *entry) summary() Summary {
 
 // State returns the inbox, newest downloads first.
 func (s *Service) State() State {
+	s.lastViewed.Store(time.Now().UnixNano())
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	st := State{

@@ -24,10 +24,11 @@ const (
 	KindIgnored = "ignored"
 )
 
-const (
-	minVideoBytes = 40 << 20
-	settleTime    = 2 * time.Minute
-)
+const minVideoBytes = 40 << 20
+
+// settleTime is how long a download must be unchanged before it counts as
+// finished. A release inside this window is rechecked automatically.
+var settleTime = time.Minute
 
 // File is one video of a release, on disk or inside an archive.
 type File struct {

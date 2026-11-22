@@ -213,6 +213,23 @@ func (a *App) inboxRelease(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, detail)
 }
 
+func (a *App) inboxPreview(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	id, err := strconv.Atoi(r.URL.Query().Get("id"))
+	if err != nil {
+		http.Error(w, "invalid title", http.StatusBadRequest)
+		return
+	}
+	preview, err := a.organizer.Preview(r.Context(), r.URL.Query().Get("kind"), id)
+	if err != nil {
+		inboxError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, preview)
+}
+
 func (a *App) inboxChoiceSave(w http.ResponseWriter, r *http.Request) {
 	if !a.requireInbox(w, r) {
 		return

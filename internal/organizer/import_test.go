@@ -677,3 +677,24 @@ func TestMultiEpisodeNFOHasOneDocumentPerEpisode(t *testing.T) {
 		t.Errorf("%d documents", n)
 	}
 }
+
+func TestPreviewHasStoryAndCast(t *testing.T) {
+	h := newHarness(t)
+	m, err := h.s.Preview(h.ctx, "movie", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Overview != "Plot" || m.Runtime != 115 || len(m.Directors) != 1 || len(m.Cast) != 1 || m.Cast[0].Role != "Lena" || m.Cast[0].Image != "/a.jpg" {
+		t.Errorf("movie: %+v", m)
+	}
+	tv, err := h.s.Preview(h.ctx, "tv", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tv.Overview != "Show plot" || len(tv.Cast) != 2 {
+		t.Errorf("show: %+v", tv)
+	}
+	if _, err := h.s.Preview(h.ctx, "person", 1); err == nil {
+		t.Error("accepted an unknown kind")
+	}
+}

@@ -80,6 +80,42 @@ function FileRow({ file: f, isShow, onChange }) {
   </li>`;
 }
 
+function TitlePreview({ match }) {
+  const [state, setState] = useState(null);
+  useEffect(() => {
+    let live = true;
+    setState(null);
+    api(q("/api/inbox/preview", { kind: match.kind, id: match.id }))
+      .then((p) => live && setState({ p }))
+      .catch(() => live && setState({ failed: true }));
+    return () => { live = false; };
+  }, [match.kind, match.id]);
+  if (!state) return html`<section class="preview is-loading" aria-busy="true"><div class="preview-skeleton"></div></section>`;
+  if (state.failed) return html`<p class="review-none">Story and cast could not be loaded.</p>`;
+  const p = state.p;
+  const facts = [p.year, p.runtime ? `${p.runtime} min` : "", p.rating ? `★ ${p.rating.toFixed(1)}` : "", (p.genres || []).join(", ")].filter(Boolean);
+  return html`<section class="preview">
+    <div class="preview-top">
+      ${match.poster ? html`<img class="preview-poster" src=${posterUrl(match.poster, "w342")} alt="" decoding="async" />` : html`<${Poster} path="" title=${p.title} />`}
+      <div class="preview-copy">
+        <strong>${p.title}</strong>
+        ${p.originalTitle && p.originalTitle !== p.title && html`<em>${p.originalTitle}</em>`}
+        <p class="preview-facts">${facts.join(" · ")}</p>
+        ${p.tagline && html`<p class="preview-tagline">${p.tagline}</p>`}
+        <p class="preview-story">${p.overview || "No description on TMDb."}</p>
+        ${p.directors?.length > 0 && html`<p class="preview-facts">Directed by ${p.directors.join(", ")}</p>`}
+      </div>
+    </div>
+    ${p.cast?.length > 0 && html`<ul class="preview-cast" aria-label="Cast">
+      ${p.cast.map((c) => html`<li key=${`${c.name}:${c.role}`}>
+        ${c.image ? html`<img src=${`https://image.tmdb.org/t/p/w185${c.image}`} alt="" loading="lazy" />` : html`<span class="preview-noface">${c.name.slice(0, 1)}</span>`}
+        <strong>${c.name}</strong>
+        ${c.role && html`<span>${c.role}</span>`}
+      </li>`)}
+    </ul>`}
+  </section>`;
+}
+
 function Candidates({ list, current, onPick }) {
   if (!list?.length) return null;
   return html`<ul class="cand-list">
@@ -217,6 +253,7 @@ function ReleaseDialog({ id, jobs, onClose, onChanged }) {
       ${detail.problems?.length > 0 && html`<ul class="review-problems">${detail.problems.map((p) => html`<li key=${p}>${p}</li>`)}</ul>`}
       ${detail.matchError && html`<p class="set-result is-error">TMDb: ${detail.matchError}</p>`}
 
+      ${detail.kind !== "ignored" && detail.match && html`<${TitlePreview} match=${detail.match} />`}
       ${detail.kind !== "ignored" && html`
         <section>
           <header class="review-head"><h3>What is it?</h3>

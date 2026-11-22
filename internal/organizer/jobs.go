@@ -498,8 +498,24 @@ func (s *Service) finishPublish(ctx context.Context, root string, scan, videos [
 			}
 		}
 	}
-	if ctx.Err() == nil {
-		s.Refresh(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+	// The job counts as done only once the inbox knows the title is in the
+	// library; otherwise the page reloads it and still sees it as new.
+	s.Refresh(ctx)
+	deadline := time.Now().Add(2 * time.Minute)
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		s.mu.RLock()
+		busy := s.scanning || s.matching
+		s.mu.RUnlock()
+		if !busy {
+			return
+		}
+		select {
+		case <-time.After(100 * time.Millisecond):
+		case <-ctx.Done():
+		}
 	}
 }
 

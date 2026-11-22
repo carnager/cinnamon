@@ -248,10 +248,12 @@ function ReleaseDialog({ id, jobs, onClose, onChanged }) {
       <span class="set-spacer"></span>
       ${job ? html`<${JobProgress} job=${job} />`
         : html`${lastJob?.status === "failed" && html`<span class="review-block is-error" title=${lastJob.error}>Failed: ${lastJob.error}</span>`}
-          ${plan.blockers?.[0] && !(lastJob?.status === "failed") && html`<span class="review-block">${plan.blockers[0]}</span>`}
-          <button type="button" class="btn btn-primary" disabled=${!plan.ready || busy || skipped} onClick=${startImport}>
-            ${isShow && plan.new > 0 ? `Add ${plan.new} episode${plan.new === 1 ? "" : "s"}` : "Add to library"}
-          </button>`}
+          ${detail.status === "in_library"
+            ? html`<span class=${cx("inbox-status", `tone-${STATUS_TONE.in_library}`)}>In your library</span>`
+            : html`${plan.blockers?.[0] && !(lastJob?.status === "failed") && html`<span class="review-block">${plan.blockers[0]}</span>`}
+              <button type="button" class="btn btn-primary" disabled=${!plan.ready || busy || skipped} onClick=${startImport}>
+                ${isShow && plan.new > 0 ? `Add ${plan.new} episode${plan.new === 1 ? "" : "s"}` : "Add to library"}
+              </button>`}`}
     </footer>
   <//>`;
 }

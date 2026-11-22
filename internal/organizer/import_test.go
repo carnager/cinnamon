@@ -323,6 +323,37 @@ func TestUnreadableFolderKeepsItsReleases(t *testing.T) {
 	}
 }
 
+// The moment a job is done, the release already reads as in the library.
+func TestFinishedJobShowsInLibraryImmediately(t *testing.T) {
+	h := newHarness(t)
+	h.video("Ausloeschung.2018.German.DL.1080p.BluRay.x264-RH/rh-a.mkv")
+	h.scan()
+	h.s.scanPaths = func(config.Library, []string) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.items = append(h.items, media.Item{Kind: "movie", LibraryID: "movies", Title: "Auslöschung", Year: 2018, TMDbID: "10",
+			Path: filepath.Join(h.movies, "Ausloeschung (2018)", "Ausloeschung (2018).mkv")})
+	}
+	r := h.release("Ausloeschung")
+	id, err := h.s.Import(h.ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j := h.job(id); j.Status != JobDone {
+		t.Fatalf("job: %+v", j)
+	}
+	d, err := h.s.Detail(h.ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Status != StatusInLibrary {
+		t.Fatalf("right after the job: %s (%s)", d.Status, d.StatusText)
+	}
+	if d.Plan.Files[0].Note != "Already in the library" {
+		t.Errorf("note: %q", d.Plan.Files[0].Note)
+	}
+}
+
 func TestImportFromZipLeavesArchiveAlone(t *testing.T) {
 	h := newHarness(t)
 	dir := filepath.Join(h.downloads, "Ausloeschung.2018.German.DL.1080p.BluRay.x264-RH")

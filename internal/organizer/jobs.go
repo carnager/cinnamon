@@ -323,6 +323,8 @@ func (s *Service) importRelease(ctx context.Context, r *runningJob, size, mod in
 	}
 	if snapshot.Archived {
 		need = snapshot.Size
+	} else if snapshot.Incoming {
+		need = 0 // linked within the same filesystem, nothing is copied
 	}
 	stagingRoot := filepath.Join(filepath.Dir(filepath.Clean(plan.Root)), stagingName)
 	if err := os.MkdirAll(stagingRoot, 0o755); err != nil {
@@ -396,9 +398,16 @@ func (s *Service) importRelease(ctx context.Context, r *runningJob, size, mod in
 			}
 			_ = os.RemoveAll(tmp)
 		} else {
-			s.setStage(r, "Copying"+label, f.Size)
-			if err := copyFile(ctx, source, dst, func(n int64) { r.done.Add(n) }); err != nil {
-				return "", warnings, err
+			if snapshot.Incoming {
+				s.setStage(r, "Moving"+label, f.Size)
+				if err := linkOrCopy(ctx, source, dst, f.Size, func(n int64) { r.done.Add(n) }); err != nil {
+					return "", warnings, err
+				}
+			} else {
+				s.setStage(r, "Copying"+label, f.Size)
+				if err := copyFile(ctx, source, dst, func(n int64) { r.done.Add(n) }); err != nil {
+					return "", warnings, err
+				}
 			}
 		}
 		s.setStage(r, "Checking video"+label, 0)
@@ -440,6 +449,10 @@ func (s *Service) importRelease(ctx context.Context, r *runningJob, size, mod in
 		if err := publishEpisodes(done, staging, plan.Root, &scan); err != nil {
 			return target, warnings, err
 		}
+	}
+
+	if snapshot.Incoming {
+		warnings = append(warnings, s.clearIncoming(ctx, &snapshot, &plan, done)...)
 	}
 
 	s.setStage(r, "Updating library", 0)

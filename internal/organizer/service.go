@@ -79,6 +79,7 @@ type Summary struct {
 	FileCount  int      `json:"fileCount"`
 	Archived   bool     `json:"archived,omitempty"`
 	Manual     bool     `json:"manual,omitempty"`
+	Incoming   bool     `json:"incoming,omitempty"`
 	Problems   []string `json:"problems,omitempty"`
 	Size       int64    `json:"size"`
 	ModTime    int64    `json:"modTime"`
@@ -89,6 +90,7 @@ type Summary struct {
 
 // State is the whole inbox.
 type State struct {
+	Incoming   string         `json:"incoming,omitempty"`
 	Folders    []string       `json:"folders"`
 	TMDb       bool           `json:"tmdb"`
 	Scanning   bool           `json:"scanning"`
@@ -166,6 +168,13 @@ type Service struct {
 	lastErr    string
 	recheck    bool
 	lastViewed atomic.Int64
+
+	incoming  string // <library parent>/_incoming, "" if there is none
+	revision  atomic.Int64
+	pulseMu   sync.Mutex
+	pulseAt   time.Time
+	pulseScan time.Time
+	pulseSig  string
 }
 
 // recheckWhileViewed limits automatic rescans to when someone is using the page.
@@ -207,6 +216,7 @@ func New(ctx context.Context, opts Options) *Service {
 	if err := s.db.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key = 'inbox.folders'`).Scan(&raw); err == nil {
 		_ = json.Unmarshal([]byte(raw), &s.folders)
 	}
+	s.incoming = incomingFolder(s)
 	return s
 }
 
@@ -258,6 +268,11 @@ func (s *Service) SetFolders(ctx context.Context, folders []string) error {
 ON CONFLICT(key) DO UPDATE SET value = excluded.value`, string(data)); err != nil {
 		return err
 	}
+	// The picker keeps opening where the downloads are, even once unwatched.
+	if old := s.Folders(); len(old) > 0 && (len(clean) == 0 || clean[0] != old[0]) {
+		_, _ = s.db.ExecContext(ctx, `INSERT INTO app_settings(key, value) VALUES ('inbox.browseStart', ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value`, old[0])
+	}
 	s.mu.Lock()
 	s.folders = clean
 	s.entries = map[string]*entry{}
@@ -285,7 +300,7 @@ func (s *Service) Refresh(context.Context) {
 // RefreshIfStale scans when the view is older than maxAge.
 func (s *Service) RefreshIfStale(ctx context.Context, maxAge time.Duration) {
 	s.mu.RLock()
-	stale := len(s.folders) > 0 && !s.scanning && time.Since(s.scannedAt) > maxAge
+	stale := (len(s.folders) > 0 || s.incoming != "") && !s.scanning && time.Since(s.scannedAt) > maxAge
 	s.mu.RUnlock()
 	if stale {
 		s.Refresh(ctx)
@@ -308,6 +323,7 @@ func (s *Service) run(ctx context.Context) {
 		}
 		s.scanning, s.again = false, false
 		s.mu.Unlock()
+		s.revision.Add(1)
 		s.scheduleRecheck(ctx)
 		s.signal() // jobs queued before a restart were waiting for this scan
 		return
@@ -353,7 +369,7 @@ func (s *Service) buildIndex(ctx context.Context) (*Index, error) {
 
 func (s *Service) scan(ctx context.Context) error {
 	started := time.Now()
-	folders := s.Folders()
+	folders := s.scanFolders()
 	idx, err := s.buildIndex(ctx)
 	if err != nil {
 		return err
@@ -382,6 +398,7 @@ func (s *Service) scan(ctx context.Context) error {
 			continue
 		}
 		for _, r := range releases {
+			r.Incoming = s.incoming != "" && folder == s.incoming
 			e := &entry{Release: r, choice: choices[r.ID]}
 			applyFileChoices(e)
 			fresh[r.ID] = e
@@ -697,7 +714,7 @@ func plural(n int, word string) string {
 func (e *entry) summary() Summary {
 	return Summary{
 		ID: e.ID, Entry: e.Entry, Kind: e.Kind, Reason: e.Reason, Title: e.Title, Year: e.Year, Seasons: e.Seasons,
-		FileCount: len(e.Files), Archived: e.Archived, Manual: e.Manual, Problems: e.Problems, Size: e.Size, ModTime: e.ModTime,
+		FileCount: len(e.Files), Archived: e.Archived, Manual: e.Manual, Incoming: e.Incoming, Problems: e.Problems, Size: e.Size, ModTime: e.ModTime,
 		Match: e.Match, Status: e.Status, StatusText: e.StatusText,
 	}
 }
@@ -708,7 +725,7 @@ func (s *Service) State() State {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	st := State{
-		Folders: append([]string{}, s.folders...), TMDb: s.tmdb != nil, Scanning: s.scanning, Matching: s.matching,
+		Folders: append([]string{}, s.folders...), Incoming: s.incoming, TMDb: s.tmdb != nil, Scanning: s.scanning, Matching: s.matching,
 		MatchDone: s.matchDone, MatchTotal: s.matchTotal, Error: s.lastErr, Counts: map[string]int{},
 		Releases: make([]Summary, 0, len(s.entries)),
 	}
@@ -824,8 +841,12 @@ func (s *Service) Browse(path string) (Browse, error) {
 	}
 	sort.Strings(roots)
 	if path == "" {
+		var start string
+		_ = s.db.QueryRow(`SELECT value FROM app_settings WHERE key = 'inbox.browseStart'`).Scan(&start)
 		if f := s.Folders(); len(f) > 0 {
 			path = f[0]
+		} else if start != "" && exists(start) {
+			path = start
 		} else if len(roots) > 0 {
 			path = roots[0]
 		}
@@ -879,6 +900,9 @@ func (s *Service) AddManual(ctx context.Context, path string) (string, error) {
 	}
 	if s.insideLibrary(path) {
 		return "", fmt.Errorf("this is already inside a library")
+	}
+	if s.incoming != "" && (path == s.incoming || strings.HasPrefix(path, s.incoming+string(filepath.Separator))) {
+		return "", fmt.Errorf("files in %s are already listed", IncomingName)
 	}
 	r, ok := DetectPath(ctx, path, s.lister, time.Now())
 	if !ok {

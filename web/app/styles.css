@@ -846,6 +846,8 @@ a.person:hover strong { color: var(--accent); }
 .plan-order { display: inline-flex; align-items: center; gap: 4px; }
 .plan-order label { display: inline-flex; align-items: center; gap: 2px; color: var(--text-3); font-size: 12px; font-weight: 700; }
 .plan-order input { width: 34px; height: 26px; padding: 0 3px; text-align: center; border-radius: 4px; border: 1px solid var(--line-strong); background: var(--bg-raised); color: var(--text); font: inherit; font-size: 12.5px; }
+.add-incoming { margin: -6px 0 8px; color: var(--text-3); font-size: 12.5px; }
+.add-incoming code { color: var(--text-2); font-size: 12px; }
 .batch-bar { position: sticky; top: 0; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-height: 34px; padding: 3px 6px; background: var(--bg); color: var(--text-3); font-size: 12.5px; }
 .batch-bar.is-active { border-radius: 4px; background: var(--surface-2); color: var(--text); }
 .batch-bar label { display: inline-flex; align-items: center; gap: 8px; margin-right: 6px; cursor: pointer; }

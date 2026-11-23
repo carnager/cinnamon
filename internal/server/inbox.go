@@ -88,6 +88,13 @@ func (a *App) inboxImport(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]int64{"job": id})
 }
 
+func (a *App) inboxPulse(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"revision": a.organizer.Pulse(a.ctx)})
+}
+
 func (a *App) inboxBatch(w http.ResponseWriter, r *http.Request) {
 	if !a.requireInbox(w, r) {
 		return

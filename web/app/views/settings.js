@@ -494,7 +494,7 @@ function LibraryRow({ library, status: s }) {
   return html`<${Row} title=${library.name} description=${[size, scan].filter(Boolean).join(" · ")} />`;
 }
 
-// Where the Add page looks for new downloads. They are only ever read.
+// Extra places the Add page looks. These are only ever read.
 function DownloadFolders() {
   const [folders, setFolders] = useState(null);
   const [saved, setSaved] = useState("");
@@ -515,7 +515,7 @@ function DownloadFolders() {
     setSaved(JSON.stringify(list));
     return "Saved. The Add page is scanning them now.";
   });
-  return html`<${Group} title="Download folders" description="The Add page offers what it finds here. Files are only read and always stay where they are.">
+  return html`<${Group} title="Download folders" description="Optional extra folders for the Add page. Files here are only read and copied. Files in _incoming, next to your libraries, are moved instead.">
     <div class="folder-list">
       ${folders.map((f, i) => html`<div class="folder-row" key=${i}>
         <input type="text" aria-label="Download folder" placeholder="/path/on/the/server" value=${f} onInput=${(e) => update(i, e.currentTarget.value)} />

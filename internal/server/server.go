@@ -262,6 +262,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/inbox/releases/{id}/manual", a.inboxManualRemove)
 	mux.HandleFunc("POST /api/inbox/releases/{id}/import", a.inboxImport)
 	mux.HandleFunc("POST /api/inbox/batch", a.inboxBatch)
+	mux.HandleFunc("GET /api/inbox/pulse", a.inboxPulse)
 	mux.HandleFunc("GET /api/inbox/preview", a.inboxPreview)
 	mux.HandleFunc("GET /api/inbox/upkeep", a.upkeepState)
 	mux.HandleFunc("POST /api/inbox/upkeep/audit", a.upkeepAudit)

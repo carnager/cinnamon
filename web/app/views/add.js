@@ -45,6 +45,7 @@ function ReleaseRow({ release: r, onOpen, selected, cursor, onSelect }) {
       <span title=${r.entry}>${r.entry}</span>
     </span>
     <span class="inbox-tags">
+      ${r.incoming && html`<span class="chip" title="Moves into the library when added">Incoming</span>`}
       ${r.manual && html`<span class="chip">Added by hand</span>`}
       ${r.archived && html`<span class="chip">Archive</span>`}
       <span class="chip">${kindLabel(r)}${r.fileCount > 1 ? ` · ${r.fileCount}` : ""}</span>
@@ -607,6 +608,19 @@ export function AddView({ query, user }) {
     const t = setInterval(load, 5000);
     return () => clearInterval(t);
   }, [settling, working]);
+  // New files in _incoming show up by themselves while the page is open.
+  const revision = useRef(null);
+  useEffect(() => {
+    const t = setInterval(async () => {
+      if (document.hidden) return;
+      try {
+        const { revision: now } = await api("/api/inbox/pulse");
+        if (revision.current !== null && now !== revision.current) load();
+        revision.current = now;
+      } catch { /* the next tick tries again */ }
+    }, 4000);
+    return () => clearInterval(t);
+  }, []);
   useEffect(() => { setShown(PAGE); setSelected(new Set()); setCursor(-1); window.scrollTo(0, 0); }, [tab]);
 
   const active = TABS.find((t) => t.id === tab) || TABS[0];
@@ -700,7 +714,8 @@ export function AddView({ query, user }) {
       </span>
     </header>
     ${error && html`<${ErrorState} error=${error} retry=${load} />`}
-    ${state && !state.folders.length && html`<div class="set-result">No download folder set yet. <${Link} href=${paths.settings("library")}>Choose one in Settings → Library<//>.</div>`}
+    ${state?.incoming && html`<p class="add-incoming">Drop files into <code>${state.incoming}</code></p>`}
+    ${state && !state.folders.length && !state.incoming && html`<div class="set-result">No download folder set yet. <${Link} href=${paths.settings("library")}>Choose one in Settings → Library<//>.</div>`}
     ${state && !state.tmdb && html`<div class="set-result is-error">TMDb isn't configured, so releases can't be matched.</div>`}
     ${state?.error && html`<div class="set-result is-error">${state.error}</div>`}
     ${state?.matching && html`<div class="add-progress" role="status"><span>Matching ${state.matchDone} of ${state.matchTotal}</span>

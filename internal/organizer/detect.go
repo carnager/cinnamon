@@ -54,7 +54,8 @@ type Release struct {
 	Files    []File   `json:"files,omitempty"`
 	Archived bool     `json:"archived,omitempty"`
 	Busy     bool     `json:"busy,omitempty"`
-	Manual   bool     `json:"manual,omitempty"` // added by hand from outside the download folders
+	Manual   bool     `json:"manual,omitempty"`   // added by hand from outside the download folders
+	Incoming bool     `json:"incoming,omitempty"` // in _incoming: leaves it when imported
 	Problems []string `json:"problems,omitempty"`
 	Size     int64    `json:"size"`
 	ModTime  int64    `json:"modTime"`

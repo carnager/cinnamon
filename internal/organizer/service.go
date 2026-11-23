@@ -46,6 +46,8 @@ type FileChoice struct {
 	Episode    *int `json:"episode,omitempty"`
 	EpisodeEnd *int `json:"episodeEnd,omitempty"`
 	Excluded   bool `json:"excluded,omitempty"`
+	// Auto says the number was worked out ("title" or "number"), not typed.
+	Auto string `json:"auto,omitempty"`
 }
 
 // Choice is everything the user decided about a release.
@@ -955,9 +957,16 @@ func (s *Service) SetChoice(ctx context.Context, id string, choice *Choice) erro
 		if choice.Kind != "" && choice.Kind != "movie" && choice.Kind != "tv" {
 			return fmt.Errorf("invalid kind")
 		}
-		data, _ := json.Marshal(choice)
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO organizer_choices(release_id, choice_json, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
-ON CONFLICT(release_id) DO UPDATE SET choice_json = excluded.choice_json, updated_at = CURRENT_TIMESTAMP`, id, string(data)); err != nil {
+		s.mu.RLock()
+		previous := 0
+		if e.choice != nil {
+			previous = e.choice.TMDbID
+		}
+		s.mu.RUnlock()
+		if choice.TMDbID != previous {
+			stripAutoNumbers(choice)
+		}
+		if err := s.saveChoice(ctx, id, choice); err != nil {
 			return err
 		}
 	}
@@ -980,6 +989,9 @@ ON CONFLICT(release_id) DO UPDATE SET choice_json = excluded.choice_json, update
 	var matchErr error
 	if s.tmdb != nil {
 		match, matchErr = s.resolve(ctx, e)
+	}
+	if choice != nil && match != nil && choice.Kind == "tv" && choice.TMDbID > 0 {
+		s.autoNumber(ctx, id, e, choice, match.ID)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

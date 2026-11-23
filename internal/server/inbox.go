@@ -88,6 +88,26 @@ func (a *App) inboxImport(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]int64{"job": id})
 }
 
+func (a *App) inboxBatch(w http.ResponseWriter, r *http.Request) {
+	if !a.requireInbox(w, r) {
+		return
+	}
+	var body struct {
+		Action string   `json:"action"`
+		IDs    []string `json:"ids"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	result, err := a.organizer.Batch(r.Context(), body.Action, body.IDs)
+	if err != nil {
+		inboxError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
 func (a *App) inboxJobCancel(w http.ResponseWriter, r *http.Request) {
 	if !a.requireInbox(w, r) {
 		return

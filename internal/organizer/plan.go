@@ -255,6 +255,9 @@ func (s *Service) planShow(ctx context.Context, e *entry, idx *Index, p *Plan, b
 					pf.Note = "TMDb has no title for this episode"
 				}
 			}
+			if pf.Note == "" && e.choice != nil && e.choice.Files[f.Path].Auto == autoByNumber {
+				pf.Note = "Numbered from the file name: the title differs, so check it"
+			}
 		}
 		p.Files = append(p.Files, pf)
 	}

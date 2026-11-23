@@ -33,10 +33,12 @@ function Poster({ path, title }) {
   return html`<span class="inbox-poster">${path ? html`<img src=${posterUrl(path, "w92")} alt="" loading="lazy" decoding="async" />` : html`<span>${(title || "?").slice(0, 1)}</span>`}</span>`;
 }
 
-function ReleaseRow({ release: r, onOpen }) {
+function ReleaseRow({ release: r, onOpen, selected, cursor, onSelect }) {
   const title = r.match?.title || r.title || r.entry;
   const year = r.match?.year || r.year;
-  return html`<li><button type="button" class="inbox-row" onClick=${() => onOpen(r.id)}>
+  return html`<li class=${cx("inbox-item", selected && "is-selected", cursor && "is-cursor")}>
+    <label class="inbox-check"><input type="checkbox" checked=${selected} aria-label=${`Select ${title}`} onClick=${(e) => onSelect(r.id, e.currentTarget.checked, e.shiftKey)} /></label>
+    <button type="button" class="inbox-row" onClick=${() => onOpen(r.id)}>
     <${Poster} path=${r.match?.poster} title=${title} />
     <span class="inbox-copy">
       <strong>${title}${year ? html` <small>(${year})</small>` : ""}</strong>
@@ -52,7 +54,10 @@ function ReleaseRow({ release: r, onOpen }) {
   </button></li>`;
 }
 
-function FileRow({ file: f, isShow, onChange }) {
+// The folder is shown once above the list; each row only needs what differs.
+const shortTarget = (target) => target.split("/").pop().replace(/^.*? - (S\d+E\d+)/, "$1");
+
+function FileRow({ file: f, isShow, onChange, onToggle }) {
   const [season, setSeason] = useState(f.numbered ? String(f.season) : "");
   const [episode, setEpisode] = useState(f.numbered ? String(f.episode) : "");
   useEffect(() => { setSeason(f.numbered ? String(f.season) : ""); setEpisode(f.numbered ? String(f.episode) : ""); }, [f.season, f.episode, f.numbered]);
@@ -64,8 +69,8 @@ function FileRow({ file: f, isShow, onChange }) {
   };
   const name = f.source.split("/").pop();
   return html`<li class=${cx("plan-file", `is-${f.state}`)}>
-    <label class="plan-use" title=${f.excluded ? "Include this file" : "Leave this file out"}>
-      <input type="checkbox" checked=${!f.excluded} aria-label=${`Include ${name}`} onChange=${(e) => onChange(f.source, { excluded: !e.currentTarget.checked })} />
+    <label class="plan-use" title="Shift-click for a range">
+      <input type="checkbox" checked=${!f.excluded} aria-label=${`Include ${name}`} onClick=${(e) => onToggle(f.source, e.currentTarget.checked, e.shiftKey)} />
     </label>
     ${isShow && html`<span class="plan-num">
       <label>S<input inputmode="numeric" aria-label="Season" value=${season} disabled=${f.excluded} onInput=${(e) => setSeason(e.currentTarget.value.replace(/\D/g, ""))} onBlur=${commit} onKeyDown=${(e) => e.key === "Enter" && commit()} /></label>
@@ -73,11 +78,32 @@ function FileRow({ file: f, isShow, onChange }) {
     </span>`}
     <span class="plan-names">
       <span class="plan-from" title=${f.source}>${f.archive ? "📦 " : ""}${name}</span>
-      ${f.target ? html`<strong class="plan-to" title=${f.target}>${f.target}</strong>` : ""}
+      ${f.target ? html`<strong class="plan-to" title=${f.target}>${shortTarget(f.target)}</strong>` : ""}
       ${f.note && html`<small>${f.note}</small>`}
     </span>
     <span class=${cx("plan-state", `state-${f.state}`)}>${{ new: "New", exists: "Already there", excluded: "Left out", unresolved: "Needs input" }[f.state]}</span>
   </li>`;
+}
+
+// Changes for every file in a release at once.
+function PlanTools({ isShow, canFill, busy, onFill, onNumber, onInclude, onInvert }) {
+  const [season, setSeason] = useState("1");
+  const [first, setFirst] = useState("1");
+  const digits = (set) => (e) => set(e.currentTarget.value.replace(/\D/g, ""));
+  return html`<div class="plan-tools">
+    ${canFill && html`<button type="button" class="tool tool-primary" disabled=${busy} onClick=${onFill}>Fill in episodes</button>`}
+    ${isShow && html`<form class="plan-order" title="Numbers the included files in name order" onSubmit=${(e) => { e.preventDefault(); if (season !== "" && first !== "") onNumber(Number(season), Number(first)); }}>
+      <label>S<input inputmode="numeric" aria-label="Season" value=${season} onInput=${digits(setSeason)} /></label>
+      <label>E<input inputmode="numeric" aria-label="First episode" value=${first} onInput=${digits(setFirst)} /></label>
+      <button type="submit" class="tool" disabled=${busy || season === "" || first === ""}>Number in order</button>
+    </form>`}
+    <span class="set-spacer"></span>
+    <span class="tool-group">
+      <button type="button" class="tool" disabled=${busy} onClick=${() => onInclude(true)}>All</button>
+      <button type="button" class="tool" disabled=${busy} onClick=${() => onInclude(false)}>None</button>
+      <button type="button" class="tool" disabled=${busy} onClick=${onInvert}>Invert</button>
+    </span>
+  </div>`;
 }
 
 const languageNames = (() => {
@@ -269,6 +295,27 @@ function UpkeepDialog({ onClose }) {
   <//>`;
 }
 
+const BATCH_ACTIONS = {
+  new: [["import", "Add", "a"], ["skip", "Skip", "s"]],
+  review: [["confirm", "Confirm", "c"], ["import", "Add", "a"], ["skip", "Skip", "s"]],
+  skipped: [["unskip", "Bring back", "u"]],
+  library: [["skip", "Skip", "s"]],
+  busy: [],
+  ignored: [],
+};
+const BATCH_DONE = { import: "queued", confirm: "confirmed", skip: "skipped", unskip: "brought back" };
+
+function BatchBar({ tab, rows, selected, setSelected, busy, onRun }) {
+  const count = rows.filter((r) => selected.has(r.id)).length;
+  const all = rows.length > 0 && count === rows.length;
+  if (!rows.length) return null;
+  return html`<div class=${cx("batch-bar", count > 0 && "is-active")}>
+    <label><input type="checkbox" checked=${all} onChange=${(e) => setSelected(new Set(e.currentTarget.checked ? rows.map((r) => r.id) : []))} /> ${count ? `${count} selected` : `${rows.length} items`}</label>
+    ${count > 0 && (BATCH_ACTIONS[tab] || []).map(([action, label, key]) => html`<button type="button" key=${action} class=${cx("tool", action === "import" && "tool-primary")} disabled=${busy} onClick=${() => onRun(action)}>${label} <kbd>${key}</kbd></button>`)}
+    <span class="batch-keys"><kbd>j</kbd><kbd>k</kbd> move <kbd>x</kbd> select <kbd>⇧</kbd> click range <kbd>↵</kbd> open <kbd>f</kbd> filter</span>
+  </div>`;
+}
+
 function JobsPanel({ jobs, onCancel, onOpen }) {
   const active = jobs.filter(jobActive);
   const recent = jobs.filter((j) => !jobActive(j) && j.status !== "cancelled").slice(0, 3);
@@ -308,8 +355,10 @@ function ReleaseDialog({ id, jobs, onClose, onChanged }) {
       setDetail(d);
       setResults(null);
       onChanged();
+      return d;
     } catch (e) {
       toast(`Not saved: ${e.message}`, { tone: "error" });
+      return null;
     } finally {
       setBusy(false);
     }
@@ -320,6 +369,42 @@ function ReleaseDialog({ id, jobs, onClose, onChanged }) {
   const setFile = (path, patch) => {
     const files = { ...(choice.files || {}) };
     files[path] = { ...(files[path] || {}), ...patch };
+    if ("season" in patch || "episode" in patch) delete files[path].auto;
+    save({ ...choice, files });
+  };
+  const fillEpisodes = async () => {
+    const d = await save({ ...choice, kind: detail.match.kind, tmdbId: detail.match.id });
+    if (d?.plan.unresolved) toast(`${d.plan.unresolved} file${d.plan.unresolved === 1 ? "" : "s"} could not be matched to an episode`);
+  };
+  const numberInOrder = (season, first) => {
+    const files = { ...(choice.files || {}) };
+    const included = detail.plan.files.filter((f) => !f.excluded)
+      .sort((a, b) => a.source.localeCompare(b.source, undefined, { numeric: true }));
+    included.forEach((f, i) => {
+      const { auto, ...kept } = files[f.source] || {};
+      files[f.source] = { ...kept, season, episode: first + i };
+    });
+    save({ ...choice, files });
+  };
+  const includeAll = (on) => {
+    const files = { ...(choice.files || {}) };
+    for (const f of detail.plan.files) files[f.source] = { ...(files[f.source] || {}), excluded: !on };
+    save({ ...choice, files });
+  };
+  const invertFiles = () => {
+    const files = { ...(choice.files || {}) };
+    for (const f of detail.plan.files) files[f.source] = { ...(files[f.source] || {}), excluded: !f.excluded };
+    save({ ...choice, files });
+  };
+  const lastFile = useRef(null);
+  const toggleFile = (path, on, range) => {
+    const list = detail.plan.files.map((f) => f.source);
+    const from = range && lastFile.current ? list.indexOf(lastFile.current) : -1;
+    const to = list.indexOf(path);
+    const targets = from < 0 ? [path] : list.slice(Math.min(from, to), Math.max(from, to) + 1);
+    lastFile.current = path;
+    const files = { ...(choice.files || {}) };
+    for (const p of targets) files[p] = { ...(files[p] || {}), excluded: !on };
     save({ ...choice, files });
   };
   const search = async (e) => {
@@ -365,6 +450,19 @@ function ReleaseDialog({ id, jobs, onClose, onChanged }) {
     onClose();
   };
 
+  const primary = useRef(null);
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && primary.current) { e.preventDefault(); primary.current(); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+  primary.current = null;
+  if (detail && !busy && !job && detail.status !== "in_library" && !detail.choice?.skip) {
+    if (detail.match && !detail.match.confident) primary.current = () => pick(detail.match);
+    else if (detail.plan.ready) primary.current = startImport;
+  }
   if (error) return html`<${Modal} title="Release" onClose=${onClose}><${ErrorState} error=${error} /><//>`;
   if (!detail) return html`<${Modal} title="Loading…" onClose=${onClose}><div class="set-loading"></div><//>`;
   const plan = detail.plan;
@@ -402,7 +500,8 @@ function ReleaseDialog({ id, jobs, onClose, onChanged }) {
             <span class="plan-count">${plan.new} new${plan.existing ? ` · ${plan.existing} already there` : ""}${plan.unresolved ? ` · ${plan.unresolved} need input` : ""}</span>
           </header>
           ${plan.root && plan.folder && html`<p class="plan-root" title=${plan.root}>${plan.existsAs ? "Into existing: " : plan.maybeAs ? "Probably already in your library: " : "New folder: "}<code>${plan.maybeAs ? plan.maybeAs.split("/").pop() : plan.folder}</code></p>`}
-          <ul class="plan-files">${plan.files.map((f) => html`<${FileRow} key=${f.source} file=${f} isShow=${isShow} onChange=${setFile} />`)}</ul>
+          ${plan.files.length > 1 && html`<${PlanTools} isShow=${isShow} canFill=${isShow && Boolean(detail.match) && plan.unresolved > 0} busy=${busy} onFill=${fillEpisodes} onNumber=${numberInOrder} onInclude=${includeAll} onInvert=${invertFiles} />`}
+          <ul class="plan-files">${plan.files.map((f) => html`<${FileRow} key=${f.source} file=${f} isShow=${isShow} onChange=${setFile} onToggle=${toggleFile} />`)}</ul>
         </section>`}
       ${detail.kind === "ignored" && html`<p class="review-none">${detail.reason}</p>`}
     </div>
@@ -416,9 +515,9 @@ function ReleaseDialog({ id, jobs, onClose, onChanged }) {
           ${detail.status === "in_library"
             ? html`<span class=${cx("inbox-status", `tone-${STATUS_TONE.in_library}`)}>In your library</span>`
             : detail.match && !detail.match.confident && !skipped
-              ? html`<button type="button" class="btn btn-primary btn-confirm" disabled=${busy} onClick=${() => pick(detail.match)}>This is the right match</button>`
+              ? html`<button type="button" class="btn btn-primary btn-confirm" disabled=${busy} onClick=${() => pick(detail.match)}title="Ctrl+Enter">This is the right match</button>`
               : html`${plan.blockers?.[0] && !(lastJob?.status === "failed") && html`<span class="review-block">${plan.blockers[0]}</span>`}
-                <button type="button" class="btn btn-primary" disabled=${!plan.ready || busy || skipped} onClick=${startImport}>
+                <button type="button" class="btn btn-primary" title="Ctrl+Enter" disabled=${!plan.ready || busy || skipped} onClick=${startImport}>
                   ${isShow && plan.new > 0 ? `Add ${plan.new} episode${plan.new === 1 ? "" : "s"}` : "Add to library"}
                 </button>`}`}
     </footer>
@@ -478,6 +577,9 @@ export function AddView({ query, user }) {
   const [browsing, setBrowsing] = useState(false);
   const [upkeep, setUpkeep] = useState(false);
   const [shown, setShown] = useState(PAGE);
+  const [selected, setSelected] = useState(() => new Set());
+  const [cursor, setCursor] = useState(-1);
+  const [batching, setBatching] = useState(false);
   const sentinel = useRef(null);
   const tab = query.get("tab") || "new";
   const filter = query.get("q") || "";
@@ -505,7 +607,7 @@ export function AddView({ query, user }) {
     const t = setInterval(load, 5000);
     return () => clearInterval(t);
   }, [settling, working]);
-  useEffect(() => { setShown(PAGE); window.scrollTo(0, 0); }, [tab]);
+  useEffect(() => { setShown(PAGE); setSelected(new Set()); setCursor(-1); window.scrollTo(0, 0); }, [tab]);
 
   const active = TABS.find((t) => t.id === tab) || TABS[0];
   const needle = filter.trim().toLowerCase();
@@ -520,6 +622,68 @@ export function AddView({ query, user }) {
     return () => io.disconnect();
   }, [shown, rows.length]);
 
+  const lastPicked = useRef(null);
+  const selectOne = (id, on, range) => {
+    const list = rows.map((r) => r.id);
+    const from = range && lastPicked.current ? list.indexOf(lastPicked.current) : -1;
+    const to = list.indexOf(id);
+    const targets = from < 0 ? [id] : list.slice(Math.min(from, to), Math.max(from, to) + 1);
+    lastPicked.current = id;
+    setSelected((old) => {
+      const next = new Set(old);
+      for (const t of targets) { if (on) next.add(t); else next.delete(t); }
+      return next;
+    });
+  };
+  const runBatch = async (action, list) => {
+    if (!list.length || batching) return;
+    setBatching(true);
+    try {
+      const res = await api("/api/inbox/batch", { method: "POST", body: { action, ids: list } });
+      const failed = res.failed || [];
+      toast(`${res.done} ${BATCH_DONE[action]}${failed.length ? `, ${failed.length} not: ${failed[0].error}` : ""}`, failed.length ? { tone: "error" } : undefined);
+      setSelected(new Set(failed.map((f) => f.id)));
+      await load();
+    } catch (e) {
+      toast(`Failed: ${e.message}`, { tone: "error" });
+    } finally {
+      setBatching(false);
+    }
+  };
+  useEffect(() => {
+    const onKey = (e) => {
+      if (openId || browsing || upkeep || e.ctrlKey || e.metaKey || e.altKey) return;
+      const el = e.target;
+      if (el instanceof HTMLElement && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName))) {
+        if (e.key === "Escape") el.blur();
+        return;
+      }
+      if (!rows.length) return;
+      const at = Math.min(cursor, rows.length - 1);
+      const move = (n) => {
+        e.preventDefault();
+        const next = Math.max(0, Math.min(rows.length - 1, at + n));
+        setCursor(next);
+        if (next >= shown) setShown(next + PAGE);
+        requestAnimationFrame(() => document.querySelector(".inbox-item.is-cursor")?.scrollIntoView({ block: "nearest" }));
+      };
+      const bound = (BATCH_ACTIONS[active.id] || []).find(([, , key]) => key === e.key);
+      if (e.key === "j" || e.key === "ArrowDown") move(1);
+      else if (e.key === "k" || e.key === "ArrowUp") move(-1);
+      else if (e.key === "x" && at >= 0) { e.preventDefault(); selectOne(rows[at].id, !selected.has(rows[at].id), false); }
+      else if (e.key === "Enter" && at >= 0 && el === document.body) { e.preventDefault(); setOpenId(rows[at].id); }
+      else if (e.key === "f") { e.preventDefault(); document.querySelector(".add-filter")?.focus(); }
+      else if (bound) {
+        const picked = rows.filter((r) => selected.has(r.id)).map((r) => r.id);
+        const list = picked.length ? picked : at >= 0 ? [rows[at].id] : [];
+        e.preventDefault();
+        runBatch(bound[0], list);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
   if (!user?.isAdmin) return html`<main class="page"><${Empty} title="Admins only" /></main>`;
   const rescan = async () => {
     await api("/api/inbox/scan", { method: "POST" }).catch(() => {});
@@ -530,9 +694,9 @@ export function AddView({ query, user }) {
     <header class="page-head add-head">
       <h1 class="display">Add</h1>
       <span class="add-actions">
-        <button type="button" class="btn btn-ghost" disabled=${working} onClick=${rescan}>${state?.scanning ? "Scanning…" : "Rescan"}</button>
-        <button type="button" class="btn btn-ghost" onClick=${() => setUpkeep(true)}>Library upkeep</button>
-        <button type="button" class="btn btn-primary" onClick=${() => setBrowsing(true)}>Add from elsewhere</button>
+        <button type="button" class="tool" disabled=${working} onClick=${rescan}>${state?.scanning ? "Scanning…" : "Rescan"}</button>
+        <button type="button" class="tool" onClick=${() => setUpkeep(true)}>Library upkeep</button>
+        <button type="button" class="tool tool-primary" onClick=${() => setBrowsing(true)}>Add from elsewhere</button>
       </span>
     </header>
     ${error && html`<${ErrorState} error=${error} retry=${load} />`}
@@ -557,7 +721,8 @@ export function AddView({ query, user }) {
     </div>
     ${!state && !error ? html`<div class="set-loading"></div>`
       : state && !rows.length ? html`<${Empty} title=${state.scanning ? "Scanning…" : "Nothing here"} />`
-      : html`<ul class="inbox-list">${rows.slice(0, shown).map((r) => html`<${ReleaseRow} key=${r.id} release=${r} onOpen=${setOpenId} />`)}</ul>`}
+      : html`<${BatchBar} tab=${active.id} rows=${rows} selected=${selected} setSelected=${setSelected} busy=${batching} onRun=${(action) => runBatch(action, rows.filter((r) => selected.has(r.id)).map((r) => r.id))} />
+        <ul class="inbox-list">${rows.slice(0, shown).map((r, i) => html`<${ReleaseRow} key=${r.id} release=${r} onOpen=${setOpenId} cursor=${i === cursor} selected=${selected.has(r.id)} onSelect=${selectOne} />`)}</ul>`}
     <div ref=${sentinel} class="sentinel" aria-hidden="true"></div>
     ${openId && html`<${ReleaseDialog} key=${openId} id=${openId} jobs=${state?.jobs || []} onClose=${() => setOpenId(null)} onChanged=${load} />`}
     ${upkeep && html`<${UpkeepDialog} onClose=${() => setUpkeep(false)} />`}

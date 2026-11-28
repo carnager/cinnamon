@@ -129,7 +129,8 @@ if [[ "$build_phone" == 1 || "$build_androidtv" == 1 ]]; then
   build_android=1
 fi
 
-version="${version:-$(cd "$repo_root" && git describe --tags --always --dirty)}"
+# Versions count from the v* release tags, not from helper tags like the rollback ones.
+version="${version:-$(cd "$repo_root" && git describe --tags --always --dirty --match 'v*')}"
 out_dir="${out_dir:-$repo_root/dist/$version}"
 commit="$(cd "$repo_root" && git rev-parse --short HEAD 2>/dev/null || true)"
 build_time="$(date -u +%Y-%m-%dT%H:%M:%SZ)"

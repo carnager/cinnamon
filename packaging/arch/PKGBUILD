@@ -20,13 +20,13 @@ sha256sums=('SKIP')
 
 pkgver() {
   cd popcorn
-  git describe --tags --always | sed 's/^v//;s/-/+/g'
+  git describe --long --tags --match 'v*' | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
 }
 
 build() {
   cd popcorn
   local version commit build_time
-  version="$(git describe --tags --always --dirty)"
+  version="$(git describe --tags --always --dirty --match 'v*')"
   commit="$(git rev-parse --short HEAD)"
   build_time="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 

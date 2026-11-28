@@ -1443,6 +1443,8 @@ fun PopcornApp() {
                 screen = Screen.ItemShelf("More like this", items, returnTo = current)
             },
             onSimilarItem = { similarItem -> screen = Screen.Detail(similarItem, null, fromDetail = current) },
+            completedItems = completedItems,
+            watchlistItems = watchlistItems,
         )
         is Screen.Actor -> ActorView(
             session = session,

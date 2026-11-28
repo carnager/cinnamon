@@ -122,6 +122,8 @@ fun DetailView(
     onActor: (Actor) -> Unit,
     onMoreLikeThis: (List<PopItem>) -> Unit,
     onSimilarItem: (PopItem) -> Unit = {},
+    completedItems: Set<Long> = emptySet(),
+    watchlistItems: Set<Long> = emptySet(),
 ) {
     val streams = remember { mutableStateListOf<StreamInfo>() }
     var detailItem by remember(item.id) { mutableStateOf(item) }
@@ -404,6 +406,8 @@ fun DetailView(
                             ItemCard(
                                 session = session,
                                 item = similarItem,
+                                watched = completedItems.contains(similarItem.id),
+                                watchlisted = watchlistItems.contains(similarItem.id),
                                 focusRequester = if (index == 0) similarFocus else null,
                                 onUp = { requestDetailFocus(castFocus) || requestDetailFocus(descriptionFocus) },
                                 onClick = { onSimilarItem(similarItem) },
